@@ -6,7 +6,7 @@ interface IconProps {
   className?: string;
 }
 
-/** Chess.com Signature Emerald Staunton Pawn Mark */
+/** Crimson Red Staunton Pawn Brand Mark on Dark Grey-Black Tile */
 export function ChessComMark({ className = "w-7 h-7" }: IconProps) {
   const uid = useId();
   const leftId = `${uid}-left`;
@@ -16,29 +16,31 @@ export function ChessComMark({ className = "w-7 h-7" }: IconProps) {
     <svg viewBox="0 0 32 36" className={className} aria-hidden="true">
       <defs>
         <linearGradient id={leftId} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#95d05a" />
-          <stop offset="100%" stopColor="#6eb03c" />
+          <stop offset="0%" stopColor="#f87171" />
+          <stop offset="100%" stopColor="#dc2626" />
         </linearGradient>
         <linearGradient id={rightId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#72ad40" />
-          <stop offset="100%" stopColor="#4c8029" />
+          <stop offset="0%" stopColor="#dc2626" />
+          <stop offset="100%" stopColor="#991b1b" />
         </linearGradient>
       </defs>
-      {/* Left Bright Facet of Staunton Pawn */}
+      {/* Subtle Dark Grey-Black Rounded Tile */}
+      <rect x="0.5" y="0.5" width="31" height="35" rx="7" fill="#2c2b28" stroke="#3f3d39" strokeWidth="1" />
+      {/* Left Bright Red Facet of Staunton Pawn */}
       <path
-        d="M16 2.5c-2.85 0-5.1 2.25-5.1 5.05 0 1.85.95 3.45 2.4 4.35-1.35.45-2.3 1.2-2.3 2.05 0 .95 1.1 1.75 2.6 2.1-1.3 4.15-3.9 7.85-6.95 10.6-.45.4-.65.95-.65 1.55v1.6h10V2.5z"
+        d="M16 4c-2.6 0-4.65 2.05-4.65 4.6 0 1.68.86 3.14 2.18 3.96-1.22.4-2.08 1.08-2.08 1.86 0 .86 1 1.58 2.36 1.9-1.18 3.76-3.54 7.12-6.3 9.6-.4.36-.6.86-.6 1.4v1.45h9.09V4z"
         fill={`url(#${leftId})`}
       />
-      {/* Right Shaded Facet of Staunton Pawn */}
+      {/* Right Shaded Crimson Facet of Staunton Pawn */}
       <path
-        d="M16 2.5v27.3h10v-1.6c0-.6-.2-1.15-.65-1.55-3.05-2.75-5.65-6.45-6.95-10.6 1.5-.35 2.6-1.15 2.6-2.1 0-.85-.95-1.6-2.3-2.05 1.45-.9 2.4-2.5 2.4-4.35C21.1 4.75 18.85 2.5 16 2.5z"
+        d="M16 4v24.77h9.09v-1.45c0-.54-.2-1.04-.6-1.4-2.76-2.48-5.12-5.84-6.3-9.6 1.36-.32 2.36-1.04 2.36-1.9 0-.78-.86-1.46-2.08-1.86 1.32-.82 2.18-2.28 2.18-3.96C20.65 6.05 18.6 4 16 4z"
         fill={`url(#${rightId})`}
       />
       {/* Glossy Top Highlight on Head */}
-      <ellipse cx="14.2" cy="6.2" rx="1.6" ry="1.3" fill="#d9f99d" opacity="0.55" />
+      <ellipse cx="14.3" cy="7.3" rx="1.45" ry="1.15" fill="#fecaca" opacity="0.7" />
       {/* Double-Stepped Base */}
-      <rect x="4.5" y="29.6" width="23" height="3.9" rx="1.6" fill="#467527" />
-      <rect x="5" y="29.6" width="11" height="1.8" rx="0.9" fill="#81b64c" opacity="0.7" />
+      <rect x="5.5" y="28.6" width="21" height="3.5" rx="1.5" fill="#7f1d1d" />
+      <rect x="6" y="28.6" width="10" height="1.6" rx="0.8" fill="#ef4444" opacity="0.75" />
     </svg>
   );
 }

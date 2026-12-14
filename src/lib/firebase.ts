@@ -1,3 +1,4 @@
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { FirebaseApp, getApps, initializeApp } from "firebase/app";
 import {
   Auth,
@@ -7,11 +8,23 @@ import {
   getAuth,
   getRedirectResult,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
   signOut,
 } from "firebase/auth";
+
+interface NativeGoogleAuthPlugin {
+  signIn(): Promise<{
+    idToken: string;
+    email?: string;
+    displayName?: string;
+    photoUrl?: string;
+  }>;
+}
+
+const NativeGoogleAuth = registerPlugin<NativeGoogleAuthPlugin>("NativeGoogleAuth");
 import {
   Firestore,
   getFirestore,
@@ -139,6 +152,23 @@ export async function signInWithFirebaseGoogle(): Promise<{
   photoURL: string | null;
 }> {
   const auth = getFirebaseAuth();
+
+  if (typeof window !== "undefined" && Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android") {
+    const nativeRes = await NativeGoogleAuth.signIn();
+    if (!nativeRes?.idToken) {
+      throw new Error("Google sign-in did not return an ID token.");
+    }
+    const credential = GoogleAuthProvider.credential(nativeRes.idToken);
+    const result = await signInWithCredential(auth, credential);
+    return {
+      firebaseUser: result.user,
+      uid: result.user.uid,
+      email: result.user.email || nativeRes.email || null,
+      displayName: result.user.displayName || nativeRes.displayName || null,
+      photoURL: result.user.photoURL || nativeRes.photoUrl || null,
+    };
+  }
+
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: "select_account" });
 

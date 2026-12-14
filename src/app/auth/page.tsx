@@ -2,7 +2,9 @@
 
 import React, { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Crown, Lock, User as UserIcon } from "lucide-react";
+import { Capacitor } from "@capacitor/core";
+import { Lock, User as UserIcon } from "lucide-react";
+import { ChessComMark } from "@/components/ChessIcons";
 import { useApp } from "@/components/AppProvider";
 import { COUNTRY_OPTIONS, detectBrowserCountry } from "@/lib/country";
 import {
@@ -157,9 +159,13 @@ function AuthFormInner() {
       router.push("/");
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || "";
+      const message = err instanceof Error ? err.message : "";
+      const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android";
+
       if (
-        code === "auth/popup-blocked" ||
-        code === "auth/operation-not-supported-in-this-environment"
+        !isNativeAndroid &&
+        (code === "auth/popup-blocked" ||
+          code === "auth/operation-not-supported-in-this-environment")
       ) {
         try {
           await startFirebaseGoogleRedirect();
@@ -168,14 +174,14 @@ function AuthFormInner() {
           // fall through to generic message
         }
       }
-      if (code === "auth/popup-closed-by-user") {
-        setError("Google sign-in popup was closed.");
+      if (code === "auth/popup-closed-by-user" || message === "USER_CANCELED") {
+        setError("Google sign-in was closed.");
       } else if (code === "auth/unauthorized-domain") {
         setError(
           "This domain is not authorized in Firebase Authentication Settings (add this domain to Authorized domains)."
         );
       } else {
-        setError("Google sign-in via Firebase failed. Please try again.");
+        setError(message || "Google sign-in via Firebase failed. Please try again.");
       }
     } finally {
       setGoogleSubmitting(false);
@@ -185,8 +191,8 @@ function AuthFormInner() {
   return (
     <div className="max-w-md mx-auto mt-6 sm:mt-12 bg-[#262421] border border-white/10 rounded-xl p-6 sm:p-8 shadow-2xl">
       <div className="flex flex-col items-center text-center mb-6">
-        <div className="w-12 h-12 rounded-xl bg-[#81b64c] flex items-center justify-center mb-3 shadow-lg">
-          <Crown className="w-7 h-7 text-white" />
+        <div className="w-14 h-14 rounded-xl bg-[#2c2b28] border border-white/15 flex items-center justify-center mb-3 shadow-lg">
+          <ChessComMark className="w-9 h-9" />
         </div>
         <h1 className="text-2xl font-extrabold text-white">
           {mode === "register" ? "Create your ChessClone Account" : "Welcome Back"}
