@@ -10,14 +10,15 @@
     "lint": "eslint",
     "cap:sync": "npm run build && npx cap sync android",
     "apk:debug": "cd android && gradlew.bat assembleDebug",
-    "exe:win": "npm run build && electron-builder --win portable",
-    "exe:linux": "npm run build && electron-builder --linux AppImage",
-    "exe:mac": "npm run build && electron-builder --mac dmg"
+    "exe:win": "npm run build && electron-builder --win portable --publish never",
+    "exe:linux": "npm run build && electron-builder --linux AppImage --publish never",
+    "exe:mac": "npm run build && electron-builder --mac dmg --publish never"
   },
   "build": {
     "appId": "com.chessclone.app",
     "productName": "ChessClone",
     "asar": false,
+    "publish": null,
     "directories": {
       "output": "dist-electron"
     },
@@ -46,8 +47,9 @@
           "arch": ["x64"]
         }
       ],
+      "icon": "electron/icon.png",
       "category": "Game",
-      "artifactName": "ChessClone-linux-${arch}.${ext}"
+      "artifactName": "ChessClone-linux-x64.AppImage"
     },
     "mac": {
       "target": [
@@ -56,6 +58,7 @@
           "arch": ["arm64", "x64"]
         }
       ],
+      "icon": "electron/icon.png",
       "category": "public.app-category.board-games",
       "identity": null,
       "artifactName": "ChessClone-mac-${arch}.${ext}"
