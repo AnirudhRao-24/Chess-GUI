@@ -38,7 +38,8 @@ import {
 } from "./ChessIcons";
 import { useApp } from "./AppProvider";
 import { BoardSettingsModal } from "./BoardSettingsModal";
-import type { FriendRecord } from "@/lib/db";
+import type { FriendRecord } from "@/types/models";
+import { getFriendsList } from "@/lib/firestore-db";
 
 interface SubNavLink {
   href: string;
@@ -188,10 +189,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user || footerPopover !== "friends") return;
     let active = true;
-    fetch("/api/friends", { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : { friends: [] }))
-      .then((data: { friends?: FriendRecord[] }) => {
-        if (active && Array.isArray(data.friends)) setFriendsList(data.friends);
+    getFriendsList(user.id)
+      .then((friends) => {
+        if (active) setFriendsList(friends);
       })
       .catch(() => {});
     return () => {
@@ -229,8 +229,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return (
       <div
         className={`flex flex-col h-full bg-[#262421] text-white ${
-          isMobile ? "w-[220px]" : "w-[170px]"
-        } px-2 pt-2 pb-3 select-none relative z-40`}
+          isMobile
+            ? "w-[232px] pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+            : "w-[170px] pt-2 pb-3"
+        } px-2 select-none relative z-40 overflow-y-auto`}
       >
         {/* Top Brand Link */}
         <Link
@@ -719,7 +721,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen flex flex-col lg:flex-row bg-[#302e2b]">
       {/* Mobile Header */}
-      <header className="lg:hidden flex items-center justify-between px-4 py-2.5 bg-[#262421] border-b border-black/40 sticky top-0 z-40">
+      <header className="lg:hidden flex items-center justify-between px-4 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 bg-[#262421] border-b border-black/40 sticky top-0 z-40">
         <Link href="/">
           <ChessPawnLogo />
         </Link>
@@ -734,7 +736,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           ) : (
             <Link
               href="/profile"
-              className="px-2.5 py-1 rounded bg-white/10 text-xs font-bold text-white"
+              className="px-2.5 py-1 rounded bg-white/10 text-xs font-bold text-white max-w-[145px] truncate"
             >
               {user.display_name} ({user.rapid_rating})
             </Link>
@@ -767,7 +769,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-w-0 overflow-x-hidden px-4 py-5 sm:px-6 lg:px-8">{children}</main>
+      <main className="flex-1 min-w-0 overflow-x-hidden px-3 pt-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5 lg:px-8">{children}</main>
 
       {/* Quick Search Modal */}
       {searchOpen && (

@@ -1,0 +1,731 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (Cloud Firestore Standard Edition)
+// ===============================================================
+//
+// Collection: users
+// Document ID: {uid} (Firebase Auth UID)
+// Publicly readable profile document (NO email or private PII stored here).
+// Fields:
+//   - username: string (required, 3..20 chars ^[a-zA-Z0-9_]{3,20}$, immutable)
+//   - username_lower: string (required, 3..20 chars == username.lower(), immutable)
+//   - display_name: string (required, 1..30 chars)
+//   - avatar_color: string (required, ^#[0-9a-fA-F]{6}$)
+//   - avatar_url: string | null (required, null or https:// URL <= 500 chars)
+//   - role: string (required, 'user' | 'admin', forced 'user' on create, immutable)
+//   - country: string (required, ^[A-Z]{2}$)
+//   - bio: string (required, 0..220 chars)
+//   - rapid_rating: int (required, 100..3500, forced 300 on create)
+//   - blitz_rating: int (required, 100..3500, forced 300 on create)
+//   - bullet_rating: int (required, 100..3500, forced 300 on create)
+//   - puzzle_rating: int (required, 100..3500, forced 300 on create)
+//   - puzzle_rush_best: int (required, 0..1000, forced 0 on create)
+//   - games_played: int (required, 0..1000000, forced 0 on create)
+//   - wins: int (required, 0..1000000, forced 0 on create)
+//   - losses: int (required, 0..1000000, forced 0 on create)
+//   - draws: int (required, 0..1000000, forced 0 on create)
+//   - created_at: string (required, ISO 8601 <= 40 chars, immutable)
+//
+// Subcollection: users/{uid}/private/{docId}
+// Owner-only private account PII (e.g., docId == 'account').
+// Fields:
+//   - email: string (required, valid email <= 254 chars)
+//   - updated_at: string (required, ISO 8601 <= 40 chars)
+//
+// Subcollection: users/{uid}/friends/{friendUid}
+// Owner-only friend list entries.
+// Fields:
+//   - username, display_name, avatar_color, avatar_url, country,
+//     rapid_rating, blitz_rating, bullet_rating, created_at
+//
+// Subcollection: users/{uid}/favorites/{gameId}
+// Owner-only favorited game references.
+// Fields:
+//   - gameId: string (required, == doc ID, 1..128 chars)
+//   - created_at: string (required, ISO 8601 <= 40 chars)
+//
+// Collection: usernames
+// Document ID: {uname} (lowercase username, ^[a-z0-9_]{3,20}$)
+// Immutable uniqueness reservation mapping username -> uid.
+// Fields:
+//   - uid: string (required, == request.auth.uid, immutable)
+//   - username: string (required, 3..20 chars, username.lower() == uname, immutable)
+//
+// Collection: games
+// Document ID: {gameId}
+// Publicly readable chess game archive & review metrics.
+// Core immutable fields: white_user_id, black_user_id, participants, white_name,
+//   black_name, white_rating, black_rating, mode, time_control, result, termination,
+//   pgn, final_fen, moves_count, opening_name, white_country, black_country,
+//   white_avatar_url, black_avatar_url, created_at.
+// Mutable post-game review/rating fields: accuracy_white, accuracy_black,
+//   opening_acc_*, middlegame_acc_*, endgame_acc_*, brilliant_*, great_*, best_*,
+//   inaccuracy_*, mistake_*, blunder_*, miss_*, brilliant_moves_json,
+//   white_rating_after, black_rating_after.
+//
+// Collection: tournaments
+// Document ID: {tournamentId}
+// Publicly readable tournaments; immutable metadata, membership-only updates.
+//
+// Collection: rooms
+// Document ID: {roomCode}
+// Publicly readable real-time multiplayer rooms with strict state transitions.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidHttpsUrl(url) {
+      return url is string &&
+             url.size() <= 500 &&
+             url.matches("^https://.*");
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+             dateStr.size() <= 40 &&
+             dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    function isValidRating(val) {
+      return val is int && val >= 100 && val <= 3500;
+    }
+
+    function isValidCounter(val, maxVal) {
+      return val is int && val >= 0 && val <= maxVal;
+    }
+
+    function isNumber(val) {
+      return val is int || val is float;
+    }
+
+    function isValidAccuracy(val) {
+      return val == null || (isNumber(val) && val >= 0 && val <= 100);
+    }
+
+    function isValidCountry(val) {
+      return val is string && val.matches("^[A-Z]{2}$");
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.matches("^#[0-9a-fA-F]{6}$");
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data) {
+      let allowed = [
+        'username', 'username_lower', 'display_name', 'avatar_color', 'avatar_url',
+        'role', 'country', 'bio', 'rapid_rating', 'blitz_rating', 'bullet_rating',
+        'puzzle_rating', 'puzzle_rush_best', 'games_played', 'wins', 'losses',
+        'draws', 'created_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(allowed) &&
+             data.username is string &&
+             data.username.matches("^[a-zA-Z0-9_]{3,20}$") &&
+             data.username_lower is string &&
+             data.username_lower == data.username.lower() &&
+             data.username_lower.matches("^[a-z0-9_]{3,20}$") &&
+             data.display_name is string &&
+             data.display_name.size() >= 1 &&
+             data.display_name.size() <= 30 &&
+             isValidHexColor(data.avatar_color) &&
+             (data.avatar_url == null || isValidHttpsUrl(data.avatar_url)) &&
+             data.role in ['user', 'admin'] &&
+             isValidCountry(data.country) &&
+             data.bio is string &&
+             data.bio.size() <= 220 &&
+             isValidRating(data.rapid_rating) &&
+             isValidRating(data.blitz_rating) &&
+             isValidRating(data.bullet_rating) &&
+             isValidRating(data.puzzle_rating) &&
+             isValidCounter(data.puzzle_rush_best, 1000) &&
+             isValidCounter(data.games_played, 1000000) &&
+             isValidCounter(data.wins, 1000000) &&
+             isValidCounter(data.losses, 1000000) &&
+             isValidCounter(data.draws, 1000000) &&
+             isValidDateString(data.created_at);
+    }
+
+    function isValidPrivateAccount(data) {
+      return hasOnlyAllowedFields(['email', 'updated_at']) &&
+             hasRequiredFields(['email', 'updated_at']) &&
+             isValidEmail(data.email) &&
+             isValidDateString(data.updated_at);
+    }
+
+    function isValidFriend(data) {
+      let allowed = [
+        'username', 'display_name', 'avatar_color', 'avatar_url', 'country',
+        'rapid_rating', 'blitz_rating', 'bullet_rating', 'created_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(allowed) &&
+             data.username is string &&
+             data.username.matches("^[a-zA-Z0-9_]{3,20}$") &&
+             data.display_name is string &&
+             data.display_name.size() >= 1 &&
+             data.display_name.size() <= 30 &&
+             isValidHexColor(data.avatar_color) &&
+             (data.avatar_url == null || isValidHttpsUrl(data.avatar_url)) &&
+             isValidCountry(data.country) &&
+             isValidRating(data.rapid_rating) &&
+             isValidRating(data.blitz_rating) &&
+             isValidRating(data.bullet_rating) &&
+             isValidDateString(data.created_at);
+    }
+
+    function isValidFavorite(data, gameId) {
+      return hasOnlyAllowedFields(['gameId', 'created_at']) &&
+             hasRequiredFields(['gameId', 'created_at']) &&
+             data.gameId is string &&
+             data.gameId == gameId &&
+             data.gameId.size() >= 1 &&
+             data.gameId.size() <= 128 &&
+             isValidDateString(data.created_at);
+    }
+
+    function isValidUsernameClaim(data, uname) {
+      return uname.matches("^[a-z0-9_]{3,20}$") &&
+             hasOnlyAllowedFields(['uid', 'username']) &&
+             hasRequiredFields(['uid', 'username']) &&
+             data.uid is string &&
+             data.uid == request.auth.uid &&
+             data.username is string &&
+             data.username.matches("^[a-zA-Z0-9_]{3,20}$") &&
+             data.username.lower() == uname;
+    }
+
+    function isValidOptionalMoveCount(data, field) {
+      return !(field in data) || isValidCounter(data[field], 500);
+    }
+
+    function isValidOptionalAccuracy(data, field) {
+      return !(field in data) || isValidAccuracy(data[field]);
+    }
+
+    function isValidGameParticipants(data) {
+      let wId = data.white_user_id;
+      let bId = data.black_user_id;
+      return data.participants is list &&
+             data.participants.size() <= 2 &&
+             (wId == null || (wId is string && wId.size() >= 1 && wId.size() <= 128 && wId in data.participants)) &&
+             (bId == null || (bId is string && bId.size() >= 1 && bId.size() <= 128 && bId in data.participants)) &&
+             (
+               (wId == null && bId == null && data.participants.size() == 0) ||
+               (wId != null && bId == null && data.participants.size() == 1) ||
+               (wId == null && bId != null && data.participants.size() == 1) ||
+               (wId != null && bId != null && (
+                 (wId == bId && data.participants.size() == 1) ||
+                 (wId != bId && data.participants.size() == 2)
+               ))
+             );
+    }
+
+    function isValidGame(data) {
+      let required = [
+        'white_user_id', 'black_user_id', 'participants', 'white_name', 'black_name',
+        'white_rating', 'black_rating', 'mode', 'time_control', 'result',
+        'termination', 'pgn', 'final_fen', 'moves_count', 'accuracy_white',
+        'accuracy_black', 'opening_name', 'created_at'
+      ];
+      let allowed = [
+        'white_user_id', 'black_user_id', 'participants', 'white_name', 'black_name',
+        'white_rating', 'black_rating', 'mode', 'time_control', 'result',
+        'termination', 'pgn', 'final_fen', 'moves_count', 'accuracy_white',
+        'accuracy_black', 'opening_name', 'created_at',
+        'white_rating_after', 'black_rating_after',
+        'white_country', 'black_country', 'white_avatar_url', 'black_avatar_url',
+        'opening_acc_white', 'opening_acc_black',
+        'middlegame_acc_white', 'middlegame_acc_black',
+        'endgame_acc_white', 'endgame_acc_black',
+        'brilliant_white', 'brilliant_black',
+        'great_white', 'great_black',
+        'best_white', 'best_black',
+        'inaccuracy_white', 'inaccuracy_black',
+        'mistake_white', 'mistake_black',
+        'blunder_white', 'blunder_black',
+        'miss_white', 'miss_black',
+        'brilliant_moves_json'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(required) &&
+             isValidGameParticipants(data) &&
+             data.white_name is string && data.white_name.size() >= 1 && data.white_name.size() <= 40 &&
+             data.black_name is string && data.black_name.size() >= 1 && data.black_name.size() <= 40 &&
+             isValidRating(data.white_rating) &&
+             isValidRating(data.black_rating) &&
+             data.mode in ['online', 'bot', 'local', 'coach'] &&
+             data.time_control is string && data.time_control.size() >= 1 && data.time_control.size() <= 20 &&
+             data.result in ['1-0', '0-1', '1/2-1/2'] &&
+             data.termination is string && data.termination.size() >= 1 && data.termination.size() <= 40 &&
+             data.pgn is string && data.pgn.size() <= 32768 &&
+             data.final_fen is string && data.final_fen.size() >= 1 && data.final_fen.size() <= 128 &&
+             isValidCounter(data.moves_count, 500) &&
+             isValidAccuracy(data.accuracy_white) &&
+             isValidAccuracy(data.accuracy_black) &&
+             (data.opening_name == null || (data.opening_name is string && data.opening_name.size() <= 120)) &&
+             isValidDateString(data.created_at) &&
+             (!('white_rating_after' in data) || data.white_rating_after == null || isValidRating(data.white_rating_after)) &&
+             (!('black_rating_after' in data) || data.black_rating_after == null || isValidRating(data.black_rating_after)) &&
+             (!('white_country' in data) || data.white_country == null || isValidCountry(data.white_country)) &&
+             (!('black_country' in data) || data.black_country == null || isValidCountry(data.black_country)) &&
+             (!('white_avatar_url' in data) || data.white_avatar_url == null || isValidHttpsUrl(data.white_avatar_url)) &&
+             (!('black_avatar_url' in data) || data.black_avatar_url == null || isValidHttpsUrl(data.black_avatar_url)) &&
+             isValidOptionalAccuracy(data, 'opening_acc_white') &&
+             isValidOptionalAccuracy(data, 'opening_acc_black') &&
+             isValidOptionalAccuracy(data, 'middlegame_acc_white') &&
+             isValidOptionalAccuracy(data, 'middlegame_acc_black') &&
+             isValidOptionalAccuracy(data, 'endgame_acc_white') &&
+             isValidOptionalAccuracy(data, 'endgame_acc_black') &&
+             isValidOptionalMoveCount(data, 'brilliant_white') &&
+             isValidOptionalMoveCount(data, 'brilliant_black') &&
+             isValidOptionalMoveCount(data, 'great_white') &&
+             isValidOptionalMoveCount(data, 'great_black') &&
+             isValidOptionalMoveCount(data, 'best_white') &&
+             isValidOptionalMoveCount(data, 'best_black') &&
+             isValidOptionalMoveCount(data, 'inaccuracy_white') &&
+             isValidOptionalMoveCount(data, 'inaccuracy_black') &&
+             isValidOptionalMoveCount(data, 'mistake_white') &&
+             isValidOptionalMoveCount(data, 'mistake_black') &&
+             isValidOptionalMoveCount(data, 'blunder_white') &&
+             isValidOptionalMoveCount(data, 'blunder_black') &&
+             isValidOptionalMoveCount(data, 'miss_white') &&
+             isValidOptionalMoveCount(data, 'miss_black') &&
+             (!('brilliant_moves_json' in data) || data.brilliant_moves_json == null || (data.brilliant_moves_json is string && data.brilliant_moves_json.size() <= 32768));
+    }
+
+    function isValidGameUpdate() {
+      let immutableFields = [
+        'white_user_id', 'black_user_id', 'participants', 'white_name', 'black_name',
+        'white_rating', 'black_rating', 'mode', 'time_control', 'result',
+        'termination', 'pgn', 'final_fen', 'moves_count', 'opening_name',
+        'white_country', 'black_country', 'white_avatar_url', 'black_avatar_url',
+        'created_at'
+      ];
+      let mutableReviewFields = [
+        'accuracy_white', 'accuracy_black',
+        'opening_acc_white', 'opening_acc_black',
+        'middlegame_acc_white', 'middlegame_acc_black',
+        'endgame_acc_white', 'endgame_acc_black',
+        'brilliant_white', 'brilliant_black',
+        'great_white', 'great_black',
+        'best_white', 'best_black',
+        'inaccuracy_white', 'inaccuracy_black',
+        'mistake_white', 'mistake_black',
+        'blunder_white', 'blunder_black',
+        'miss_white', 'miss_black',
+        'brilliant_moves_json',
+        'white_rating_after', 'black_rating_after'
+      ];
+      let diffKeys = request.resource.data.diff(resource.data).affectedKeys();
+      let isParticipant = isAuthenticated() && request.auth.uid in resource.data.participants;
+      let isGuestReviewOnly = resource.data.participants.size() == 0 &&
+                              !diffKeys.hasAny(['white_rating_after', 'black_rating_after']);
+      let ratingAfterValid =
+        (!diffKeys.hasAny(['white_rating_after']) || (isAuthenticated() && resource.data.white_user_id == request.auth.uid)) &&
+        (!diffKeys.hasAny(['black_rating_after']) || (isAuthenticated() && resource.data.black_user_id == request.auth.uid));
+
+      return isValidGame(request.resource.data) &&
+             areImmutableFieldsUnchanged(immutableFields) &&
+             diffKeys.hasOnly(mutableReviewFields) &&
+             ratingAfterValid &&
+             (isParticipant || isGuestReviewOnly);
+    }
+
+    function isValidTournament(data) {
+      let allowed = [
+        'title', 'description', 'tc', 'format', 'type', 'game_type', 'game_time',
+        'duration', 'rated', 'pairing_logic', 'rounds', 'days_per_move', 'group_size',
+        'min_rating', 'max_rating', 'max_players', 'setup_type', 'start_at', 'status',
+        'created_by_user_id', 'created_by_name', 'participant_keys', 'players_count',
+        'created_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(allowed) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             data.description is string && data.description.size() <= 400 &&
+             data.tc is string && data.tc.size() >= 1 && data.tc.size() <= 20 &&
+             data.format in ['Bullet', 'Blitz', 'Rapid'] &&
+             data.type in ['Arena', 'Swiss', 'Daily Knockout'] &&
+             data.game_type in ['Standard', 'Chess960'] &&
+             data.game_time is string && data.game_time.size() >= 1 && data.game_time.size() <= 24 &&
+             data.duration is string && data.duration.size() >= 1 && data.duration.size() <= 30 &&
+             data.rated in [0, 1] &&
+             data.pairing_logic is string && data.pairing_logic.size() >= 1 && data.pairing_logic.size() <= 32 &&
+             (data.rounds == null || (data.rounds is int && data.rounds >= 1 && data.rounds <= 50)) &&
+             (data.days_per_move == null || (data.days_per_move is int && data.days_per_move >= 1 && data.days_per_move <= 30)) &&
+             (data.group_size == null || (data.group_size is int && data.group_size >= 2 && data.group_size <= 100)) &&
+             (data.min_rating == null || isValidRating(data.min_rating)) &&
+             (data.max_rating == null || isValidRating(data.max_rating)) &&
+             (data.max_players == null || (data.max_players is int && data.max_players >= 2 && data.max_players <= 500)) &&
+             data.setup_type is string && data.setup_type.size() >= 1 && data.setup_type.size() <= 32 &&
+             (data.start_at == null || (data.start_at is string && data.start_at.size() <= 40)) &&
+             data.status in ['Open', 'Active', 'Finished'] &&
+             (data.created_by_user_id == null || (data.created_by_user_id is string && data.created_by_user_id.size() >= 1 && data.created_by_user_id.size() <= 128)) &&
+             data.created_by_name is string && data.created_by_name.size() >= 1 && data.created_by_name.size() <= 40 &&
+             data.participant_keys is list &&
+             data.participant_keys.size() <= 500 &&
+             data.players_count is int &&
+             data.players_count == data.participant_keys.size() &&
+             isValidDateString(data.created_at);
+    }
+
+    function isValidTournamentMembershipUpdate() {
+      let oldKeys = resource.data.participant_keys;
+      let newKeys = request.resource.data.participant_keys;
+      let isNoOp = newKeys == oldKeys;
+      let isJoinByOne = newKeys.size() == oldKeys.size() + 1 &&
+                        newKeys.hasAll(oldKeys) &&
+                        (resource.data.max_players == null || newKeys.size() <= resource.data.max_players) &&
+                        (!isAuthenticated() || ('u-' + request.auth.uid) in newKeys);
+      let isLeaveByOne = oldKeys.size() == newKeys.size() + 1 &&
+                         oldKeys.hasAll(newKeys) &&
+                         (!isAuthenticated() || (
+                           ('u-' + request.auth.uid) in oldKeys &&
+                           !(('u-' + request.auth.uid) in newKeys)
+                         ));
+
+      return isValidTournament(request.resource.data) &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participant_keys', 'players_count']) &&
+             (isNoOp || isJoinByOne || isLeaveByOne);
+    }
+
+    function isValidRoomSeat(seat) {
+      return seat == null || (
+        seat is map &&
+        seat.keys().hasOnly(['uid', 'playerKey', 'name', 'rating', 'remainingMs', 'connected']) &&
+        seat.keys().hasAll(['uid', 'playerKey', 'name', 'rating', 'remainingMs', 'connected']) &&
+        (seat.uid == null || (seat.uid is string && seat.uid.size() >= 1 && seat.uid.size() <= 128)) &&
+        seat.playerKey is string &&
+        seat.playerKey.size() >= 3 &&
+        seat.playerKey.size() <= 64 &&
+        seat.name is string &&
+        seat.name.size() >= 1 &&
+        seat.name.size() <= 30 &&
+        isValidRating(seat.rating) &&
+        isNumber(seat.remainingMs) &&
+        seat.remainingMs >= 0 &&
+        seat.remainingMs <= 1209600000 &&
+        seat.connected is bool
+      );
+    }
+
+    function isValidChatMessage(msg) {
+      return msg is map &&
+             msg.keys().hasOnly(['id', 'sender', 'text', 'ts']) &&
+             msg.keys().hasAll(['id', 'sender', 'text', 'ts']) &&
+             msg.id is string &&
+             msg.id.size() <= 64 &&
+             msg.sender is string &&
+             msg.sender.size() <= 30 &&
+             msg.text is string &&
+             msg.text.size() <= 200 &&
+             isNumber(msg.ts);
+    }
+
+    function isCallerSeat(seat) {
+      return seat != null && (
+        (isAuthenticated() && seat.uid == request.auth.uid && seat.playerKey == ('u:' + request.auth.uid)) ||
+        (!isAuthenticated() && seat.uid == null && seat.playerKey.matches("^g:[a-z0-9]{3,16}$"))
+      );
+    }
+
+    function isSameSeatIdentity(a, b) {
+      return (a == null && b == null) ||
+             (a != null && b != null && a.uid == b.uid && a.playerKey == b.playerKey);
+    }
+
+    function isValidRoom(data, roomCode) {
+      let required = [
+        'code', 'timeControl', 'variant', 'baseMs', 'incMs', 'status',
+        'fen', 'pgn', 'turn', 'inCheck', 'lastMove', 'moves',
+        'white', 'black', 'drawOfferFrom', 'rematchVotes', 'result',
+        'termination', 'clockStarted', 'lastMoveAt', 'chat',
+        'createdAtMs', 'updatedAtMs'
+      ];
+      let allowed = [
+        'code', 'timeControl', 'variant', 'baseMs', 'incMs', 'status',
+        'fen', 'pgn', 'turn', 'inCheck', 'lastMove', 'moves',
+        'white', 'black', 'drawOfferFrom', 'rematchVotes', 'result',
+        'termination', 'savedGameId', 'eloAppliedFor',
+        'clockStarted', 'lastMoveAt', 'chat', 'createdAtMs', 'updatedAtMs'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(required) &&
+             data.code is string &&
+             data.code == roomCode &&
+             data.code.matches("^[A-Z0-9]{4,10}$") &&
+             data.timeControl in [
+               '1+0', '1+1', '2+1', '3+0', '3+2', '5+0', '10+0', '10+5',
+               '15+10', '30+0', '45+45', '1d', '2d', '3d', '7d', '14d'
+             ] &&
+             data.variant in ['standard', 'chess960'] &&
+             data.baseMs is int && data.baseMs >= 60000 && data.baseMs <= 1209600000 &&
+             data.incMs is int && data.incMs >= 0 && data.incMs <= 45000 &&
+             data.status in ['waiting', 'active', 'finished'] &&
+             data.fen is string && data.fen.size() >= 10 && data.fen.size() <= 128 &&
+             data.pgn is string && data.pgn.size() >= 1 && data.pgn.size() <= 32768 &&
+             data.turn in ['w', 'b'] &&
+             data.inCheck is bool &&
+             (data.lastMove == null || (
+               data.lastMove is map &&
+               data.lastMove.keys().hasOnly(['from', 'to']) &&
+               data.lastMove.keys().hasAll(['from', 'to']) &&
+               data.lastMove.from is string && data.lastMove.from.size() == 2 &&
+               data.lastMove.to is string && data.lastMove.to.size() == 2
+             )) &&
+             data.moves is list &&
+             data.moves.size() <= 500 &&
+             (data.moves.size() == 0 || (data.moves[data.moves.size() - 1] is string && data.moves[data.moves.size() - 1].size() <= 16)) &&
+             isValidRoomSeat(data.white) &&
+             isValidRoomSeat(data.black) &&
+             (data.drawOfferFrom == null || data.drawOfferFrom in ['w', 'b']) &&
+             data.rematchVotes is list && data.rematchVotes.size() <= 2 &&
+             (data.result == null || data.result in ['1-0', '0-1', '1/2-1/2']) &&
+             (data.termination == null || (data.termination is string && data.termination.size() >= 1 && data.termination.size() <= 40)) &&
+             (!('savedGameId' in data) || data.savedGameId == null || (data.savedGameId is string && data.savedGameId.size() >= 1 && data.savedGameId.size() <= 128)) &&
+             (!('eloAppliedFor' in data) || (data.eloAppliedFor is list && data.eloAppliedFor.size() <= 2)) &&
+             data.clockStarted is bool &&
+             (data.lastMoveAt == null || (isNumber(data.lastMoveAt) && data.lastMoveAt >= 0)) &&
+             data.chat is list &&
+             data.chat.size() <= 40 &&
+             (data.chat.size() == 0 || isValidChatMessage(data.chat[data.chat.size() - 1])) &&
+             isNumber(data.createdAtMs) && data.createdAtMs > 0 &&
+             isNumber(data.updatedAtMs) && data.updatedAtMs >= data.createdAtMs;
+    }
+
+    function isValidRoomSeatsUpdate(oldData, newData) {
+      let isRematch = oldData.status == 'finished' && newData.status == 'active';
+      return (
+        isRematch &&
+        oldData.white != null &&
+        oldData.black != null &&
+        isSameSeatIdentity(newData.white, oldData.black) &&
+        isSameSeatIdentity(newData.black, oldData.white) &&
+        newData.moves.size() == 0 &&
+        newData.result == null &&
+        newData.termination == null &&
+        (!('savedGameId' in newData) || newData.savedGameId == null) &&
+        (!('eloAppliedFor' in newData) || newData.eloAppliedFor.size() == 0)
+      ) || (
+        !isRematch &&
+        (isSameSeatIdentity(newData.white, oldData.white) ||
+         (oldData.white == null && oldData.status == 'waiting' && isCallerSeat(newData.white))) &&
+        (isSameSeatIdentity(newData.black, oldData.black) ||
+         (oldData.black == null && oldData.status == 'waiting' && isCallerSeat(newData.black)))
+      );
+    }
+
+    function isCallerAuthRoomPlayer(oldData) {
+      return isAuthenticated() && (
+        (oldData.white != null && oldData.white.uid == request.auth.uid) ||
+        (oldData.black != null && oldData.black.uid == request.auth.uid)
+      );
+    }
+
+    function isValidRoomUpdate(roomCode) {
+      let oldData = resource.data;
+      let newData = request.resource.data;
+      let diffKeys = newData.diff(oldData).affectedKeys();
+      let gameFields = [
+        'status', 'fen', 'pgn', 'turn', 'inCheck', 'lastMove', 'moves',
+        'white', 'black', 'drawOfferFrom', 'rematchVotes', 'result',
+        'termination', 'savedGameId', 'eloAppliedFor', 'clockStarted', 'lastMoveAt'
+      ];
+      let validTransition =
+        (oldData.status == 'waiting' && newData.status in ['waiting', 'active']) ||
+        (oldData.status == 'active' && newData.status in ['active', 'finished']) ||
+        (oldData.status == 'finished' && newData.status in ['finished', 'active']);
+      let bothSeatsAuth = oldData.white != null && oldData.white.uid != null &&
+                          oldData.black != null && oldData.black.uid != null;
+      let isRematch = oldData.status == 'finished' && newData.status == 'active';
+
+      return isValidRoom(newData, roomCode) &&
+             areImmutableFieldsUnchanged(['code', 'createdAtMs', 'baseMs', 'incMs', 'timeControl', 'variant']) &&
+             validTransition &&
+             isValidRoomSeatsUpdate(oldData, newData) &&
+             (!diffKeys.hasAny(gameFields) || !bothSeatsAuth || isCallerAuthRoomPlayer(oldData)) &&
+             (!diffKeys.hasAny(['eloAppliedFor']) || isRematch || (
+               isCallerAuthRoomPlayer(oldData) &&
+               (!('eloAppliedFor' in oldData) || newData.eloAppliedFor.hasAll(oldData.eloAppliedFor)) &&
+               request.auth.uid in newData.eloAppliedFor
+             )) &&
+             (!diffKeys.hasAny(['savedGameId']) || isRematch || (
+               oldData.status == 'finished' &&
+               (!('savedGameId' in oldData) || oldData.savedGameId == null) &&
+               newData.savedGameId is string
+             ));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Public user profiles (strictly no PII; email lives under users/{uid}/private).
+    match /users/{uid} {
+      allow read: if true;
+
+      allow create: if isOwner(uid) &&
+                       isValidUser(request.resource.data) &&
+                       request.resource.data.role == 'user' &&
+                       request.resource.data.rapid_rating == 300 &&
+                       request.resource.data.blitz_rating == 300 &&
+                       request.resource.data.bullet_rating == 300 &&
+                       request.resource.data.puzzle_rating == 300 &&
+                       request.resource.data.puzzle_rush_best == 0 &&
+                       request.resource.data.games_played == 0 &&
+                       request.resource.data.wins == 0 &&
+                       request.resource.data.losses == 0 &&
+                       request.resource.data.draws == 0;
+
+      allow update: if isOwner(uid) &&
+                       isValidUser(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['role', 'username', 'username_lower', 'created_at']);
+
+      allow delete: if false;
+
+      // 2. Private account PII (email).
+      match /private/{docId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) &&
+                                 isValidPrivateAccount(request.resource.data);
+      }
+
+      // 3a. Owner-only friends list.
+      match /friends/{friendUid} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) &&
+                                 friendUid != uid &&
+                                 isValidFriend(request.resource.data);
+      }
+
+      // 3b. Owner-only favorite games list.
+      match /favorites/{gameId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) &&
+                                 isValidFavorite(request.resource.data, gameId);
+      }
+    }
+
+    // 4. Immutable username reservation index.
+    match /usernames/{uname} {
+      allow read: if true;
+
+      allow create: if isAuthenticated() &&
+                       !exists(/databases/$(database)/documents/usernames/$(uname)) &&
+                       isValidUsernameClaim(request.resource.data, uname);
+
+      allow update, delete: if false;
+    }
+
+    // 5. Public game archive & post-game analysis review metrics.
+    match /games/{gameId} {
+      allow read: if true;
+
+      allow create: if isValidGame(request.resource.data) && (
+        (isAuthenticated() && (
+          (request.resource.data.mode in ['bot', 'coach'] &&
+           request.resource.data.participants.size() == 1 &&
+           request.auth.uid in request.resource.data.participants) ||
+          (request.resource.data.mode == 'local' &&
+           request.resource.data.participants.size() == 0)
+        )) ||
+        (request.resource.data.mode == 'online' &&
+         (!isAuthenticated() ||
+          request.auth.uid in request.resource.data.participants ||
+          request.resource.data.participants.size() == 0))
+      );
+
+      allow update: if isValidGameUpdate();
+
+      allow delete: if false;
+    }
+
+    // 6. Public tournaments with immutable config and bounded join/leave updates.
+    match /tournaments/{tournamentId} {
+      allow read: if true;
+
+      allow create: if isValidTournament(request.resource.data) &&
+                       request.resource.data.status == 'Open' &&
+                       request.resource.data.participant_keys.size() == 1 &&
+                       request.resource.data.players_count == 1 && (
+                         (isAuthenticated() &&
+                          request.resource.data.created_by_user_id == request.auth.uid &&
+                          ('u-' + request.auth.uid) in request.resource.data.participant_keys) ||
+                         (!isAuthenticated() &&
+                          request.resource.data.created_by_user_id == null)
+                       );
+
+      allow update: if isValidTournamentMembershipUpdate();
+
+      allow delete: if false;
+    }
+
+    // 7. Publicly readable online rooms with strict seat & state transition rules.
+    match /rooms/{roomCode} {
+      allow read: if true;
+
+      allow create: if isValidRoom(request.resource.data, roomCode) &&
+                       request.resource.data.status == 'waiting' &&
+                       request.resource.data.moves.size() == 0 &&
+                       request.resource.data.result == null &&
+                       request.resource.data.termination == null &&
+                       request.resource.data.clockStarted == false &&
+                       request.resource.data.lastMove == null &&
+                       request.resource.data.lastMoveAt == null &&
+                       request.resource.data.drawOfferFrom == null &&
+                       request.resource.data.rematchVotes.size() == 0 &&
+                       (!('savedGameId' in request.resource.data) || request.resource.data.savedGameId == null) &&
+                       (!('eloAppliedFor' in request.resource.data) || request.resource.data.eloAppliedFor.size() == 0) &&
+                       (
+                         (isCallerSeat(request.resource.data.white) && request.resource.data.black == null) ||
+                         (request.resource.data.white == null && isCallerSeat(request.resource.data.black))
+                       );
+
+      allow update: if isValidRoomUpdate(roomCode);
+
+      allow delete: if false;
+    }
+
+    // Default deny catch-all for any unspecified paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

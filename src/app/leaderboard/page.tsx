@@ -2,7 +2,8 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { UserRecord } from "@/lib/db";
+import { UserRecord } from "@/types/models";
+import { getLeaderboard } from "@/lib/firestore-db";
 import { UserAvatar } from "@/components/UserAvatar";
 import { CountryFlag } from "@/components/CountryFlag";
 import {
@@ -32,10 +33,9 @@ export default function LeaderboardPage() {
 
   useEffect(() => {
     let active = true;
-    fetch(`/api/leaderboard?category=${category}`, { cache: "no-store" })
-      .then((r) => r.json())
-      .then((data: { players?: UserRecord[] }) => {
-        if (active && data.players) setPlayers(data.players);
+    getLeaderboard(category)
+      .then((list) => {
+        if (active) setPlayers(list);
       })
       .finally(() => {
         if (active) setLoadedCategory(category);

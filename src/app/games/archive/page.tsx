@@ -24,7 +24,9 @@ import {
 } from "@/components/ChessIcons";
 import { ChessPiece } from "@/components/ChessPiece";
 import { CountryFlag } from "@/components/CountryFlag";
-import { GameRecord } from "@/lib/db";
+import { GameRecord } from "@/types/models";
+import { getGamesList, toggleFavoriteGame } from "@/lib/firestore-db";
+import { isSafeAvatarUrl } from "@/lib/security";
 import { useApp } from "@/components/AppProvider";
 
 type HistoryFilter = "All" | "Favorites" | "Live" | "Daily" | "Bot" | "Coach";
@@ -76,17 +78,6 @@ function formatTimeLabel(tc: string, mode: "live" | "daily" | "bot" | "coach"): 
     return n === 1 ? "1 day" : `${n} days`;
   }
   return tc;
-}
-
-function getGuestParticipantKey(): string {
-  if (typeof window === "undefined") return "guest";
-  const key = "chessclone_guest_participant";
-  let stored = window.localStorage.getItem(key);
-  if (!stored) {
-    stored = `guest:${Math.random().toString(36).slice(2, 10)}`;
-    window.localStorage.setItem(key, stored);
-  }
-  return stored;
 }
 
 function DailySunIcon({ className = "w-6 h-6" }: { className?: string }) {
@@ -154,21 +145,20 @@ export default function GameHistoryPage() {
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   useEffect(() => {
     if (loadingUser) return;
     let active = true;
-    const pk = encodeURIComponent(getGuestParticipantKey());
-    const url = user
-      ? `/api/games?userId=${user.id}&limit=100&participantKey=${pk}`
-      : `/api/games?guestOnly=1&limit=100&participantKey=${pk}`;
 
-    fetch(url, { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d: { games?: GameRecord[] }) => {
+    getGamesList(
+      user
+        ? { userId: user.id, limitCount: 100, viewerUid: user.id }
+        : { guestOnly: true, limitCount: 100 }
+    )
+      .then((list) => {
         if (!active) return;
-        setDbGames(Array.isArray(d.games) ? d.games : []);
+        setDbGames(list);
       })
       .catch(() => {
         if (!active) return;
@@ -220,16 +210,7 @@ export default function GameHistoryPage() {
       prev.map((g) => (g.id === game.id ? { ...g, is_favorite: nextFav } : g))
     );
     try {
-      const res = await fetch("/api/games", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          gameId: game.id,
-          favorite: nextFav,
-          participantKey: getGuestParticipantKey(),
-        }),
-      });
-      if (!res.ok) throw new Error("Failed");
+      await toggleFavoriteGame(game.id, nextFav, user?.id ?? null);
     } catch {
       setDbGames((prev) =>
         prev.map((g) => (g.id === game.id ? { ...g, is_favorite: !nextFav } : g))
@@ -237,7 +218,7 @@ export default function GameHistoryPage() {
     }
   };
 
-  const toggleSelect = (id: number) => {
+  const toggleSelect = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
@@ -298,13 +279,14 @@ export default function GameHistoryPage() {
   ) => {
     if (isBotOpponent) return <BotHeadIcon className="w-4 h-4 shrink-0" />;
     if (isCoachOpponent) return <CoachAvatar className="w-4 h-4 rounded-[2px] shrink-0" />;
-    if (avatarUrl) {
+    if (isSafeAvatarUrl(avatarUrl)) {
       return (
         // eslint-disable-next-line @next/next/no-img-element
         <img
           src={avatarUrl}
           alt={name}
           className="w-4 h-4 rounded-[2px] object-cover shrink-0"
+          referrerPolicy="no-referrer"
         />
       );
     }

@@ -44,7 +44,8 @@ import { useApp } from "@/components/AppProvider";
 import { computeMaterialSummary } from "@/lib/chess-helpers";
 import { detectOpening } from "@/lib/openings";
 import { playChessSound } from "@/lib/sounds";
-import { GameRecord } from "@/lib/db";
+import { GameRecord } from "@/types/models";
+import { getGameById, getGamesList } from "@/lib/firestore-db";
 import {
   PositionEvalResult,
   RichAnalyzedMove,
@@ -420,7 +421,7 @@ function AnalysisInner() {
     setShowExplain(false);
   }, []);
 
-  const [loadedGameId, setLoadedGameId] = useState<number | null>(null);
+  const [loadedGameId, setLoadedGameId] = useState<string | null>(null);
   const autoReviewedGameRef = useRef<string | null>(null);
 
   const loadPgnIntoTimeline = useCallback(
@@ -474,12 +475,11 @@ function AnalysisInner() {
     return () => window.cancelAnimationFrame(raf);
   }, [fenParam, loadPgnIntoTimeline]);
 
-  // Load real saved games from database (no fake fallback)
+  // Load real saved games (Firestore + local offline archive)
   useEffect(() => {
-    fetch("/api/games?limit=25", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((data: { games?: GameRecord[] }) => {
-        setRecentGames(Array.isArray(data.games) ? data.games : []);
+    getGamesList({ limitCount: 25 })
+      .then((games) => {
+        setRecentGames(games);
       })
       .catch(() => {
         setRecentGames([]);
@@ -491,7 +491,7 @@ function AnalysisInner() {
     async (
       sansInput: string[],
       meta?: {
-        gameId?: number | null;
+        gameId?: string | null;
         whiteRating?: number | null;
         blackRating?: number | null;
         depthOverride?: number;
@@ -538,10 +538,8 @@ function AnalysisInner() {
   // and automatically review every completed full game once opened
   useEffect(() => {
     if (!gameIdParam) return;
-    fetch(`/api/games/${encodeURIComponent(gameIdParam)}`, { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { game?: GameRecord } | null) => {
-        const game = data?.game;
+    getGameById(gameIdParam)
+      .then((game) => {
         if (!game) return;
         setLoadedGameId(game.id);
         setWhiteName(game.white_name);

@@ -61,13 +61,40 @@ import { detectOpening } from "@/lib/openings";
 import {
   RichGameSummary,
   autoReviewFinishedGame,
+  evaluateHintPosition,
   patchGameAccuracy,
-  requestServerBotMove,
+  requestClientBotMove,
   saveCachedGameReview,
 } from "@/lib/stockfish-review";
 import { playChessSound } from "@/lib/sounds";
 import type { EngineMoveResult } from "@/lib/engine";
-import { FriendRecord, GameRecord, UserRecord } from "@/lib/db";
+import { FriendRecord, GameRecord, UserRecord } from "@/types/models";
+import { isFirebaseConfigured } from "@/lib/firebase";
+import {
+  addFriendByUsername,
+  getFriendsList,
+  getGamesList,
+  getLeaderboard,
+  saveGameRecord,
+} from "@/lib/firestore-db";
+import {
+  acceptOnlineDraw,
+  applyMyOnlineEloIfNeeded,
+  computeLiveClocks,
+  createOnlineRoom,
+  declineOnlineDraw,
+  findOrCreateQuickMatch,
+  getClientPlayerKey,
+  joinOnlineRoom,
+  makeOnlineMove,
+  offerOnlineDraw,
+  OnlineRoomDoc,
+  resignOnlineGame,
+  sendOnlineChat,
+  subscribeLobby,
+  subscribeRoom,
+  voteOnlineRematch,
+} from "@/lib/firestore-rooms";
 
 export type PlayViewMode = "hub" | "online" | "bot" | "local";
 type TimeControl =
@@ -107,26 +134,7 @@ const TIME_PRESETS: Array<{
   { id: "15+10", label: "15 + 10", group: "Rapid", baseMs: 900_000, incMs: 10_000 },
 ];
 
-interface OnlineRoomState {
-  code: string;
-  timeControl: string;
-  status: "waiting" | "active" | "finished";
-  fen: string;
-  pgn: string;
-  turn: Color;
-  inCheck: boolean;
-  lastMove: { from: string; to: string } | null;
-  moves: string[];
-  white: { name: string; rating: number; remainingMs: number; connected: boolean } | null;
-  black: { name: string; rating: number; remainingMs: number; connected: boolean } | null;
-  drawOfferFrom: Color | null;
-  rematchVotes: string[];
-  result: "1-0" | "0-1" | "1/2-1/2" | null;
-  termination: string | null;
-  savedGameId?: number | null;
-  clockStarted: boolean;
-  chat: Array<{ id: string; sender: string; text: string; ts: number }>;
-}
+type OnlineRoomState = OnlineRoomDoc;
 
 function getTcConfig(tc: string) {
   if (tc === "untimed") return { id: "untimed" as TimeControl, label: "No Timer", group: "Rapid" as const, baseMs: 0, incMs: 0 };
@@ -166,10 +174,6 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
   // Sync mode when query param changes
   const [prevUrlKey, setPrevUrlKey] = useState(`${defaultView}|${urlMode}|${urlRoom}|${urlBot}`);
   const curUrlKey = `${defaultView}|${urlMode}|${urlRoom}|${urlBot}`;
-  if (curUrlKey !== prevUrlKey) {
-    setPrevUrlKey(curUrlKey);
-    setMode(initialMode);
-  }
 
   // Online Lobby state
   const [ratedMatch, setRatedMatch] = useState(true);
@@ -205,7 +209,7 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
   const [gameStatus, setGameStatus] = useState<"active" | "finished">("active");
   const [result, setResult] = useState<"1-0" | "0-1" | "1/2-1/2" | null>(null);
   const [termination, setTermination] = useState<string | null>(null);
-  const [savedGameId, setSavedGameId] = useState<number | null>(null);
+  const [savedGameId, setSavedGameId] = useState<string | null>(null);
   const [ratingDelta, setRatingDelta] = useState<number | null>(null);
   const [showGameOverModal, setShowGameOverModal] = useState(false);
   const [postGameReview, setPostGameReview] = useState<RichGameSummary | null>(null);
@@ -233,11 +237,12 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
   const pendingBotRef = useRef<string | null>(null);
   const pendingHintRef = useRef<string | null>(null);
 
-  // Online WebSocket state
-  const wsRef = useRef<WebSocket | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
+  // Online Firestore room state
+  const [activeRoomCode, setActiveRoomCode] = useState<string | null>(urlRoom ? urlRoom.toUpperCase() : null);
+  const wsConnected = mode === "online" && isFirebaseConfigured();
   const [onlineSearching, setOnlineSearching] = useState(false);
   const [onlineRoom, setOnlineRoom] = useState<OnlineRoomState | null>(null);
+  const prevRoomRef = useRef<OnlineRoomState | null>(null);
   const [myOnlineColor, setMyOnlineColor] = useState<Color | "spectator">("w");
   const [joinCodeInput, setJoinCodeInput] = useState(urlRoom || "");
   const [onlineError, setOnlineError] = useState<string | null>(null);
@@ -245,6 +250,15 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
   const [copiedCode, setCopiedCode] = useState(false);
 
   const activeBot: BotProfile = useMemo(() => getBotById(selectedBotId), [selectedBotId]);
+
+  useEffect(() => {
+    if (curUrlKey !== prevUrlKey) {
+      queueMicrotask(() => {
+        setPrevUrlKey(curUrlKey);
+        setMode(initialMode);
+      });
+    }
+  }, [curUrlKey, initialMode, prevUrlKey]);
 
   useEffect(() => {
     const worker = new Worker(
@@ -255,24 +269,25 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
       worker.terminate();
       workerRef.current = null;
     };
-  }, []);
+  }, [setBotThinking]);
 
   // Load Online Games, Players & Friends data
   useEffect(() => {
     if (mode !== "online") return;
-    fetch("/api/games?limit=20", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d: { games?: GameRecord[] }) => d.games && setRecentGames(d.games))
+    getGamesList({ limitCount: 20, viewerUid: user?.id ?? null })
+      .then((games) => setRecentGames(games))
       .catch(() => {});
-    fetch("/api/leaderboard?category=rapid", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d: { players?: UserRecord[] }) => d.players && setTopPlayers(d.players))
+    getLeaderboard("rapid")
+      .then((players) => setTopPlayers(players))
       .catch(() => {});
-    fetch("/api/friends", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d: { friends?: FriendRecord[] }) => d.friends && setFriends(d.friends))
-      .catch(() => {});
-  }, [mode]);
+    if (user?.id) {
+      getFriendsList(user.id)
+        .then((list) => setFriends(list))
+        .catch(() => {});
+    } else {
+      queueMicrotask(() => setFriends([]));
+    }
+  }, [mode, user?.id]);
 
   const persistOfflineGame = useCallback(
     async (
@@ -313,10 +328,8 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
           : 300;
 
       try {
-        const res = await fetch("/api/games", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+        const res = await saveGameRecord(
+          {
             whiteName,
             blackName,
             whiteRating,
@@ -331,23 +344,17 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
             openingName: op.name,
             humanColor: hColor,
             rated: currentMode === "bot",
-          }),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            game?: { id: number };
-            ratingDelta?: number;
-            user?: UserRecord | null;
-          };
-          if (data.game?.id) setSavedGameId(data.game.id);
-          if (typeof data.ratingDelta === "number") setRatingDelta(data.ratingDelta);
-          if (data.user) setUser(data.user);
-        }
+          },
+          user
+        );
+        if (res.game?.id) setSavedGameId(res.game.id);
+        if (typeof res.ratingDelta === "number") setRatingDelta(res.ratingDelta);
+        if (res.user) setUser(res.user);
       } catch {
         // ignore
       }
     },
-    [activeBot, setUser, timeControl, user]
+    [activeBot, setRatingDelta, setSavedGameId, setUser, timeControl, user]
   );
 
   const finishOfflineGame = useCallback(
@@ -408,7 +415,24 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
         });
       }
     },
-    [activeBot, humanColor, markBotDefeated, mode, persistOfflineGame, soundEnabled, user?.rapid_rating]
+    [
+      activeBot,
+      humanColor,
+      markBotDefeated,
+      mode,
+      persistOfflineGame,
+      setBotQuote,
+      setBotThinking,
+      setGameStatus,
+      setPostGameReview,
+      setPostGameReviewLoading,
+      setPremove,
+      setResult,
+      setShowGameOverModal,
+      setTermination,
+      soundEnabled,
+      user?.rapid_rating,
+    ]
   );
 
   const playSoundForMove = useCallback(
@@ -439,7 +463,7 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     pendingBotRef.current = reqId;
     const fenSnapshot = c.fen();
 
-    void requestServerBotMove(fenSnapshot, bot.rating, bot.blunderRate).then(
+    void requestClientBotMove(fenSnapshot, bot.rating, bot.blunderRate).then(
       (serverRes) => {
         if (pendingBotRef.current !== reqId) return;
         if (serverRes) {
@@ -468,7 +492,7 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
         }
       }
     );
-  }, []);
+  }, [setBotThinking]);
 
   const executeOfflinePlayerMove = useCallback(
     (from: string, to: string, promotion?: PieceSymbol) => {
@@ -530,6 +554,13 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
       mode,
       playSoundForMove,
       previewPly,
+      setBlackClockMs,
+      setFen,
+      setHintArrows,
+      setLastMove,
+      setMoves,
+      setOrientation,
+      setWhiteClockMs,
       timeControl,
       triggerBotTurn,
     ]
@@ -691,7 +722,36 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
         setTimeout(() => triggerBotTurn(bot, "b"), 350);
       }
     },
-    [mode, preferredColor, selectedBotId, soundEnabled, timeControl, triggerBotTurn]
+    [
+      mode,
+      preferredColor,
+      selectedBotId,
+      setBlackClockMs,
+      setBotInGame,
+      setBotQuote,
+      setBotThinking,
+      setFen,
+      setGameStatus,
+      setHintArrows,
+      setHumanColor,
+      setLastMove,
+      setLiveEvalCp,
+      setMoves,
+      setOrientation,
+      setPostGameReview,
+      setPostGameReviewLoading,
+      setPremove,
+      setPreviewPly,
+      setRatingDelta,
+      setResult,
+      setSavedGameId,
+      setShowGameOverModal,
+      setTermination,
+      setWhiteClockMs,
+      soundEnabled,
+      timeControl,
+      triggerBotTurn,
+    ]
   );
 
   // Offline clocks
@@ -722,128 +782,118 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     return () => clearInterval(interval);
   }, [blackClockMs, finishOfflineGame, gameStatus, mode, moves.length, whiteClockMs]);
 
-  // WebSocket setup for Online Mode
+  // Firestore Lobby + URL room join setup for Online Mode
   useEffect(() => {
-    if (mode !== "online") {
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-        setWsConnected(false);
-      }
+    if (mode !== "online") return;
+
+    const configured = isFirebaseConfigured();
+    if (!configured) {
+      queueMicrotask(() =>
+        setOnlineError("Firebase is not configured. Sign in or set NEXT_PUBLIC_FIREBASE_* keys.")
+      );
       return;
     }
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-    wsRef.current = ws;
+    const unsubLobby = subscribeLobby((lobby) => {
+      setLobbyState(lobby);
+    });
 
-    ws.onopen = () => {
-      setWsConnected(true);
-      setOnlineError(null);
-      if (urlRoom) {
-        ws.send(
-          JSON.stringify({
-            type: "join_room",
-            code: urlRoom,
-            userId: user?.id ?? null,
-            name: user?.display_name || "Challenger",
-            rating: user?.rapid_rating ?? 300,
-          })
-        );
-      }
-    };
-
-    ws.onmessage = (evt) => {
-      const msg = JSON.parse(evt.data);
-      if (msg.type === "lobby_state") {
-        setLobbyState({
-          playingCount: msg.playingCount ?? 0,
-          gamesToday: msg.gamesToday ?? 0,
-          activeRooms: msg.activeRooms ?? [],
-        });
-        return;
-      }
-      if (msg.type === "error") {
-        setOnlineError(msg.message);
-        return;
-      }
-      if (msg.type === "searching") {
-        setOnlineSearching(true);
-        return;
-      }
-      if (msg.type === "search_cancelled") {
-        setOnlineSearching(false);
-        return;
-      }
-      if (msg.type === "joined") {
-        setOnlineSearching(false);
-        setShowGameOverModal(false);
-        setPreviewPly(null);
-        setPremove(null);
-        setMyOnlineColor(msg.color);
-        if (msg.color === "w" || msg.color === "b") {
-          setOrientation(msg.color);
+    if (urlRoom) {
+      void joinOnlineRoom(urlRoom, user).then((res) => {
+        if (!res.ok) {
+          setOnlineError(res.error);
+        } else {
+          setOnlineError(null);
+          setActiveRoomCode(res.code);
+          setMyOnlineColor(res.color);
+          if (res.color === "w" || res.color === "b") setOrientation(res.color);
         }
-        playChessSound("start", soundEnabled);
-        return;
-      }
-      if (msg.type === "room_state") {
-        setOnlineRoom((prev) => {
-          if (prev && msg.moves.length > prev.moves.length) {
-            const lastSan = msg.moves[msg.moves.length - 1];
-            playSoundForMove(lastSan, lastSan.includes("x") ? "p" : undefined);
-            setPreviewPly(null);
-          }
-          if (prev && prev.status === "finished" && msg.status === "active") {
-            setShowGameOverModal(false);
-            reviewGenRef.current++;
-            setPostGameReview(null);
-            setPostGameReviewLoading(false);
-          }
-          if (prev && prev.status !== "finished" && msg.status === "finished") {
-            playChessSound("end", soundEnabled);
-            setShowGameOverModal(true);
-            refreshUser();
-            if (msg.moves.length >= 2) {
-              const gen = ++reviewGenRef.current;
-              setPostGameReview(null);
-              setPostGameReviewLoading(true);
-              void autoReviewFinishedGame({
-                sans: msg.moves,
-                gameId: msg.savedGameId ?? null,
-                whiteRating: msg.white?.rating ?? null,
-                blackRating: msg.black?.rating ?? null,
-                depth: 14,
-                isCancelled: () => reviewGenRef.current !== gen,
-              }).then((summary) => {
-                if (reviewGenRef.current === gen) {
-                  setPostGameReview(summary);
-                  setPostGameReviewLoading(false);
-                }
-              });
-            }
-          }
-          return msg;
-        });
-      }
-    };
-
-    ws.onclose = () => {
-      setWsConnected(false);
-      setOnlineSearching(false);
-    };
+      });
+    }
 
     return () => {
-      ws.close();
+      unsubLobby();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode]);
+  }, [mode, urlRoom, user]);
 
-  const sendWs = useCallback((payload: Record<string, unknown>) => {
-    if (wsRef.current && wsRef.current.readyState === 1) {
-      wsRef.current.send(JSON.stringify(payload));
+  // Firestore real-time subscription to active room
+  useEffect(() => {
+    if (mode !== "online" || !activeRoomCode) {
+      prevRoomRef.current = null;
+      queueMicrotask(() => setOnlineRoom(null));
+      return;
     }
-  }, []);
+
+    const unsub = subscribeRoom(activeRoomCode, (room) => {
+      if (!room) {
+        setOnlineRoom(null);
+        prevRoomRef.current = null;
+        return;
+      }
+
+      const myKey = getClientPlayerKey(user);
+      if (room.white?.playerKey === myKey) setMyOnlineColor("w");
+      else if (room.black?.playerKey === myKey) setMyOnlineColor("b");
+
+      const prev = prevRoomRef.current;
+      const { whiteMs, blackMs } = computeLiveClocks(room);
+      const synced: OnlineRoomState = {
+        ...room,
+        white: room.white ? { ...room.white, remainingMs: Math.round(whiteMs) } : null,
+        black: room.black ? { ...room.black, remainingMs: Math.round(blackMs) } : null,
+      };
+
+      if (prev && synced.moves.length > prev.moves.length) {
+        const lastSan = synced.moves[synced.moves.length - 1];
+        playSoundForMove(lastSan, lastSan.includes("x") ? "p" : undefined);
+        setPreviewPly(null);
+      }
+
+      if (!prev && synced.status === "active") {
+        setOnlineSearching(false);
+        playChessSound("start", soundEnabled);
+      } else if (prev?.status === "waiting" && synced.status === "active") {
+        setOnlineSearching(false);
+        playChessSound("start", soundEnabled);
+      }
+
+      if (prev && prev.status === "finished" && synced.status === "active") {
+        setShowGameOverModal(false);
+        reviewGenRef.current++;
+        setPostGameReview(null);
+        setPostGameReviewLoading(false);
+      }
+
+      if (prev && prev.status !== "finished" && synced.status === "finished") {
+        playChessSound("end", soundEnabled);
+        setShowGameOverModal(true);
+        void applyMyOnlineEloIfNeeded(synced, user).then(() => refreshUser());
+        if (synced.moves.length >= 2) {
+          const gen = ++reviewGenRef.current;
+          setPostGameReview(null);
+          setPostGameReviewLoading(true);
+          void autoReviewFinishedGame({
+            sans: synced.moves,
+            gameId: synced.savedGameId ?? null,
+            whiteRating: synced.white?.rating ?? null,
+            blackRating: synced.black?.rating ?? null,
+            depth: 14,
+            isCancelled: () => reviewGenRef.current !== gen,
+          }).then((summary) => {
+            if (reviewGenRef.current === gen) {
+              setPostGameReview(summary);
+              setPostGameReviewLoading(false);
+            }
+          });
+        }
+      }
+
+      prevRoomRef.current = synced;
+      setOnlineRoom(synced);
+    });
+
+    return () => unsub();
+  }, [activeRoomCode, mode, playSoundForMove, refreshUser, soundEnabled, user]);
 
   // Execute online premove when turn returns to us
   useEffect(() => {
@@ -859,9 +909,15 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     const pm = premove;
     queueMicrotask(() => {
       setPremove(null);
-      sendWs({ type: "move", from: pm.from, to: pm.to, promotion: "q" });
+      void makeOnlineMove({
+        code: onlineRoom.code,
+        myColor: onlineRoom.turn,
+        from: pm.from,
+        to: pm.to,
+        promotion: "q",
+      });
     });
-  }, [mode, myOnlineColor, onlineRoom, premove, sendWs]);
+  }, [mode, myOnlineColor, onlineRoom, premove]);
 
   const onlineStatus = onlineRoom?.status;
   const onlineClockStarted = onlineRoom?.clockStarted;
@@ -894,7 +950,15 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
   const handleOnlineMove = (from: string, to: string, promotion?: PieceSymbol) => {
     if (!onlineRoom || onlineRoom.status !== "active" || previewPly !== null) return false;
     if (myOnlineColor !== onlineRoom.turn) return false;
-    sendWs({ type: "move", from, to, promotion: promotion || "q" });
+    void makeOnlineMove({
+      code: onlineRoom.code,
+      myColor: onlineRoom.turn,
+      from,
+      to,
+      promotion: promotion || "q",
+    }).then((res) => {
+      if (!res.ok && res.error) setOnlineError(res.error);
+    });
     return true;
   };
 
@@ -904,13 +968,8 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     pendingHintRef.current = reqId;
     const fenSnapshot = chessRef.current.fen();
 
-    void fetch("/api/analyze", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fen: fenSnapshot, depth: 12, multiPv: 1 }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((res: { bestFrom?: string; bestTo?: string } | null) => {
+    void evaluateHintPosition(fenSnapshot, 12)
+      .then((res) => {
         if (pendingHintRef.current !== reqId) return;
         if (res?.bestFrom && res?.bestTo) {
           pendingHintRef.current = null;
@@ -1331,7 +1390,11 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                       {mode === "online" ? (
                         <button
                           type="button"
-                          onClick={() => sendWs({ type: "rematch" })}
+                          onClick={() =>
+                            onlineRoom &&
+                            (myOnlineColor === "w" || myOnlineColor === "b") &&
+                            void voteOnlineRematch(onlineRoom.code, myOnlineColor)
+                          }
                           className="chess-btn-secondary py-2 rounded-[8px] text-xs flex items-center justify-center gap-1"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
@@ -1517,52 +1580,67 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
             initialFriendView={urlFriend}
             joinCodeInput={joinCodeInput}
             setJoinCodeInput={setJoinCodeInput}
-            onStartQuickMatch={(tc, variant) =>
-              sendWs({
-                type: "quick_match",
-                timeControl: tc,
-                variant,
-                userId: user?.id ?? null,
-                name: user?.display_name || "Guest",
-                rating: user?.rapid_rating ?? 300,
-              })
-            }
-            onCancelMatch={() => sendWs({ type: "cancel_match" })}
-            onCreateRoom={(tc, variant) =>
-              sendWs({
-                type: "create_room",
-                timeControl: tc,
-                variant,
-                color: preferredColor,
-                userId: user?.id ?? null,
-                name: user?.display_name || "Host",
-                rating: user?.rapid_rating ?? 300,
-              })
-            }
-            onJoinRoom={(code) =>
-              sendWs({
-                type: "join_room",
-                code,
-                userId: user?.id ?? null,
-                name: user?.display_name || "Challenger",
-                rating: user?.rapid_rating ?? 300,
-              })
-            }
+            onStartQuickMatch={async (tc, variant) => {
+              setOnlineSearching(true);
+              setOnlineError(null);
+              try {
+                const match = await findOrCreateQuickMatch({
+                  timeControl: tc,
+                  variant: variant === "chess960" ? "chess960" : "standard",
+                  user,
+                });
+                setActiveRoomCode(match.code);
+                setMyOnlineColor(match.color);
+                setOrientation(match.color);
+                if (!match.waiting) setOnlineSearching(false);
+              } catch (err) {
+                setOnlineSearching(false);
+                setOnlineError(err instanceof Error ? err.message : "Quick match failed.");
+              }
+            }}
+            onCancelMatch={() => {
+              setOnlineSearching(false);
+              setActiveRoomCode(null);
+              setOnlineRoom(null);
+            }}
+            onCreateRoom={async (tc, variant) => {
+              setOnlineError(null);
+              try {
+                const created = await createOnlineRoom({
+                  timeControl: tc,
+                  preferredColor,
+                  variant: variant === "chess960" ? "chess960" : "standard",
+                  user,
+                });
+                setActiveRoomCode(created.code);
+                setMyOnlineColor(created.color);
+                setOrientation(created.color);
+                playChessSound("start", soundEnabled);
+              } catch (err) {
+                setOnlineError(err instanceof Error ? err.message : "Could not create room.");
+              }
+            }}
+            onJoinRoom={async (code) => {
+              setOnlineError(null);
+              const res = await joinOnlineRoom(code, user);
+              if (!res.ok) {
+                setOnlineError(res.error);
+              } else {
+                setActiveRoomCode(res.code);
+                setMyOnlineColor(res.color);
+                if (res.color === "w" || res.color === "b") setOrientation(res.color);
+                playChessSound("start", soundEnabled);
+              }
+            }}
             onAddFriend={async (username) => {
-              const res = await fetch("/api/friends", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ username }),
-              });
-              const d = (await res.json()) as { error?: string };
+              if (!user) return { ok: false, error: "Sign in to add friends." };
+              const res = await addFriendByUsername(user, username);
               if (res.ok) {
-                const fr = await fetch("/api/friends", { cache: "no-store" }).then((r) =>
-                  r.json()
-                );
-                if (fr.friends) setFriends(fr.friends);
+                const fr = await getFriendsList(user.id).catch(() => []);
+                setFriends(fr);
                 return { ok: true };
               }
-              return { ok: false, error: d.error };
+              return { ok: false, error: res.error };
             }}
           />
         )}
@@ -1951,14 +2029,18 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                   <div className="flex gap-1.5">
                     <button
                       type="button"
-                      onClick={() => sendWs({ type: "accept_draw" })}
+                      onClick={() =>
+                        onlineRoom &&
+                        (myOnlineColor === "w" || myOnlineColor === "b") &&
+                        void acceptOnlineDraw(onlineRoom.code, myOnlineColor)
+                      }
                       className="px-2.5 py-1 rounded bg-[#81b64c] text-white text-xs font-bold"
                     >
                       Accept
                     </button>
                     <button
                       type="button"
-                      onClick={() => sendWs({ type: "decline_draw" })}
+                      onClick={() => onlineRoom && void declineOnlineDraw(onlineRoom.code)}
                       className="px-2.5 py-1 rounded bg-[#383531] text-white text-xs font-bold"
                     >
                       Decline
@@ -2039,7 +2121,14 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                       <button
                         key={q}
                         type="button"
-                        onClick={() => sendWs({ type: "chat", text: q })}
+                        onClick={() =>
+                          onlineRoom &&
+                          void sendOnlineChat(
+                            onlineRoom.code,
+                            user?.display_name || (myOnlineColor === "w" ? "White" : myOnlineColor === "b" ? "Black" : "Spectator"),
+                            q
+                          )
+                        }
                         className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[10px] text-white/80"
                       >
                         {q}
@@ -2058,8 +2147,12 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (!chatInput.trim()) return;
-                    sendWs({ type: "chat", text: chatInput });
+                    if (!chatInput.trim() || !onlineRoom) return;
+                    void sendOnlineChat(
+                      onlineRoom.code,
+                      user?.display_name || (myOnlineColor === "w" ? "White" : myOnlineColor === "b" ? "Black" : "Spectator"),
+                      chatInput
+                    );
                     setChatInput("");
                   }}
                   className="flex gap-1.5"
@@ -2118,7 +2211,11 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                     <button
                       type="button"
                       disabled={!onlineRoom || onlineRoom.status !== "active"}
-                      onClick={() => sendWs({ type: "offer_draw" })}
+                      onClick={() =>
+                        onlineRoom &&
+                        (myOnlineColor === "w" || myOnlineColor === "b") &&
+                        void offerOnlineDraw(onlineRoom.code, myOnlineColor)
+                      }
                       className="chess-btn-secondary h-11 rounded-[10px] flex items-center justify-center gap-1.5 text-xs disabled:opacity-40"
                     >
                       <Handshake className="w-4 h-4" />
@@ -2127,7 +2224,11 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                     <button
                       type="button"
                       disabled={!onlineRoom || onlineRoom.status !== "active"}
-                      onClick={() => sendWs({ type: "resign" })}
+                      onClick={() =>
+                        onlineRoom &&
+                        (myOnlineColor === "w" || myOnlineColor === "b") &&
+                        void resignOnlineGame(onlineRoom.code, myOnlineColor)
+                      }
                       className="chess-btn-secondary h-11 rounded-[10px] flex items-center justify-center gap-1.5 text-xs disabled:opacity-40"
                     >
                       <Flag className="w-4 h-4" />
@@ -2135,7 +2236,10 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                     </button>
                     <button
                       type="button"
-                      onClick={() => setOnlineRoom(null)}
+                      onClick={() => {
+                        setActiveRoomCode(null);
+                        setOnlineRoom(null);
+                      }}
                       className="chess-btn-secondary h-11 rounded-[10px] flex items-center justify-center gap-1.5 text-xs"
                     >
                       <Plus className="w-4 h-4" />

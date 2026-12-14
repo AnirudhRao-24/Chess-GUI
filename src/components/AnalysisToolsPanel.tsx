@@ -22,7 +22,7 @@ import {
   OpeningExplorerIcon,
 } from "@/components/ChessIcons";
 import { ChessPiece } from "@/components/ChessPiece";
-import { GameRecord } from "@/lib/db";
+import { GameRecord } from "@/types/models";
 
 export type AnalysisSubview =
   | "hub"
@@ -214,7 +214,7 @@ export function AnalysisToolsPanel({
   const [searchModeFilter, setSearchModeFilter] = useState<"all" | "online" | "bot" | "coach">("all");
   const [searchPlayerInput, setSearchPlayerInput] = useState("");
   const [searchColorFilter, setSearchColorFilter] = useState<"any" | "w" | "b">("any");
-  const [selectedSearchGameId, setSelectedSearchGameId] = useState<number | null>(null);
+  const [selectedSearchGameId, setSelectedSearchGameId] = useState<string | null>(null);
 
   // Classroom state
   const [classroomCode, setClassroomCode] = useState<string | null>(null);

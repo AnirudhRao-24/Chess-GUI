@@ -3,7 +3,8 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { Search } from "lucide-react";
-import { UserRecord } from "@/lib/db";
+import { UserRecord } from "@/types/models";
+import { getLeaderboard } from "@/lib/firestore-db";
 import { UserAvatar } from "@/components/UserAvatar";
 import { CountryFlag } from "@/components/CountryFlag";
 import {
@@ -16,10 +17,9 @@ export default function SocialPage() {
   const [query, setQuery] = useState("");
 
   useEffect(() => {
-    fetch("/api/leaderboard?category=rapid", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((data: { players?: UserRecord[] }) => {
-        if (data.players) setPlayers(data.players);
+    getLeaderboard("rapid")
+      .then((list) => {
+        setPlayers(list);
       })
       .catch(() => {});
   }, []);

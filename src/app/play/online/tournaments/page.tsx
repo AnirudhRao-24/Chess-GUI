@@ -8,37 +8,19 @@ import {
   MedalBadgeIcon,
   RapidClockIcon,
 } from "@/components/ChessIcons";
+import { useApp } from "@/components/AppProvider";
+import {
+  createTournamentRecord,
+  getTournamentsList,
+  toggleTournamentMembership,
+} from "@/lib/firestore-db";
+import { TournamentRecord } from "@/types/models";
 
 type TournamentFormat = "Bullet" | "Blitz" | "Rapid";
 type TournamentKind = "Arena" | "Swiss" | "Daily Knockout";
 type TabKey = "current" | "schedule" | "watch" | "create";
 
-interface TournamentRow {
-  id: number;
-  title: string;
-  description: string;
-  tc: string;
-  format: TournamentFormat;
-  type: TournamentKind;
-  game_type: string;
-  game_time: string;
-  duration: string;
-  rated: number;
-  pairing_logic: string;
-  rounds: number;
-  days_per_move: number;
-  min_rating: number | null;
-  max_rating: number | null;
-  group_size: number;
-  max_players: number | null;
-  setup_type: string;
-  start_at: string | null;
-  status: string;
-  created_by_name: string;
-  players_count: number;
-  joined: boolean;
-  created_at: string;
-}
+type TournamentRow = TournamentRecord;
 
 const TIME_CONTROL_OPTIONS = [
   "1 min",
@@ -261,6 +243,7 @@ function PlusIcon({ className = "w-4 h-4" }: { className?: string }) {
 }
 
 export default function TournamentsPage() {
+  const { user } = useApp();
   const [activeTab, setActiveTab] = useState<TabKey>("current");
   const [tournaments, setTournaments] = useState<TournamentRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -327,15 +310,10 @@ export default function TournamentsPage() {
       setStartHour((prev) => (prev === "12" ? String(plus30.getHours()).padStart(2, "0") : prev));
     });
 
-    const pk = encodeURIComponent(getParticipantKey());
-    fetch(`/api/tournaments?participantKey=${pk}`, { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) throw new Error("Failed to load tournaments");
-        return (await res.json()) as { tournaments: TournamentRow[] };
-      })
-      .then((data) => {
+    getTournamentsList(user, getParticipantKey())
+      .then((list) => {
         if (!active) return;
-        setTournaments(Array.isArray(data.tournaments) ? data.tournaments : []);
+        setTournaments(list);
         setErrorMsg(null);
       })
       .catch(() => {
@@ -355,7 +333,7 @@ export default function TournamentsPage() {
       window.cancelAnimationFrame(raf);
       window.clearInterval(clockTimer);
     };
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     function handleOutsideClick(e: MouseEvent) {
@@ -422,25 +400,20 @@ export default function TournamentsPage() {
   const handleToggleJoin = async (row: TournamentRow) => {
     const action = row.joined ? "leave" : "join";
     try {
-      const res = await fetch("/api/tournaments", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          tournamentId: row.id,
-          action,
-          participantKey: getParticipantKey(),
-        }),
-      });
-      if (!res.ok) throw new Error("Failed to update registration");
-      const data = (await res.json()) as { tournament: TournamentRow };
-      setTournaments((prev) => prev.map((t) => (t.id === row.id ? data.tournament : t)));
+      const updated = await toggleTournamentMembership(
+        row.id,
+        action,
+        user,
+        getParticipantKey()
+      );
+      setTournaments((prev) => prev.map((t) => (t.id === row.id ? updated : t)));
       if (selectedTournament?.id === row.id) {
-        setSelectedTournament(data.tournament);
+        setSelectedTournament(updated);
       }
       setStatusNotice(
         action === "join"
-          ? `Registered for "${data.tournament.title}".`
-          : `Withdrew from "${data.tournament.title}".`
+          ? `Registered for "${updated.title}".`
+          : `Withdrew from "${updated.title}".`
       );
     } catch {
       setErrorMsg("Could not update tournament registration.");
@@ -496,10 +469,8 @@ export default function TournamentsPage() {
       : startDateTime.toISOString();
 
     try {
-      const res = await fetch("/api/tournaments", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const created = await createTournamentRecord(
+        {
           title: cleanTitle,
           description: description.trim(),
           tc: effectiveTc,
@@ -519,19 +490,16 @@ export default function TournamentsPage() {
           setupType,
           startAt: isoStart,
           participantKey: getParticipantKey(),
-        }),
-      });
-      const payload = (await res.json()) as { tournament?: TournamentRow; error?: string };
-      if (!res.ok || !payload.tournament) {
-        throw new Error(payload.error || "Failed to create tournament");
-      }
+        },
+        user
+      );
 
-      setTournaments((prev) => [payload.tournament!, ...prev]);
+      setTournaments((prev) => [created, ...prev]);
       setCreateKind(null);
       setActiveTab("current");
       setFormatFilter("All");
       setTypeFilter("All");
-      setStatusNotice(`Created "${payload.tournament.title}".`);
+      setStatusNotice(`Created "${created.title}".`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to create tournament.");
     } finally {
@@ -852,7 +820,7 @@ export default function TournamentsPage() {
                       className="hover:bg-white/[0.03] transition-colors cursor-pointer"
                     >
                       <td className="py-3.5 px-2 text-xs font-semibold text-[#8b8985]">
-                        {formatStartHourLabel(row.start_at, row.created_at)}
+                        {formatStartHourLabel(row.start_at ?? null, row.created_at)}
                       </td>
                       <td className="py-3.5 px-2">
                         <div className="flex items-center gap-2.5">

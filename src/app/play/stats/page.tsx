@@ -32,7 +32,8 @@ import type {
   FullUserStatsResponse,
   ModeStatsPayload,
   StatsModeKey,
-} from "@/app/api/stats/route";
+} from "@/lib/stats-calc";
+import { getFullUserStats } from "@/lib/firestore-db";
 
 type FilterMode = "all" | Exclude<StatsModeKey, "puzzles">;
 type DaysOption = "7" | "30" | "90" | "365" | "all";
@@ -179,10 +180,9 @@ export default function PlayStatsPage() {
   useEffect(() => {
     if (!user || !currentFetchKey) return;
     let active = true;
-    fetch(`/api/stats?days=${encodeURIComponent(daysFilter)}`, { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: FullUserStatsResponse | null) => {
-        if (active && data?.authenticated) {
+    getFullUserStats(user, daysFilter)
+      .then((data) => {
+        if (active && data.authenticated) {
           setStats(data);
         }
       })

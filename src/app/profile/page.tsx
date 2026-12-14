@@ -24,7 +24,15 @@ import {
   RapidClockIcon,
 } from "@/components/ChessIcons";
 import { COUNTRY_OPTIONS } from "@/lib/country";
-import { FriendRecord, GameRecord, UserRecord } from "@/lib/db";
+import { FriendRecord, GameRecord, UserRecord } from "@/types/models";
+import {
+  addFriendByUsername,
+  getFriendsList,
+  getGamesList,
+  getUserByUsername,
+  toggleFavoriteGame,
+  updateMyProfile,
+} from "@/lib/firestore-db";
 
 const COLORS = ["#81b64c", "#f59e0b", "#3b82f6", "#ef4444", "#a855f7", "#14b8a6"];
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -138,9 +146,8 @@ function ProfileInner() {
     let active = true;
 
     if (targetUsername) {
-      fetch(`/api/users/${encodeURIComponent(targetUsername)}`, { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: { user: UserRecord; games: GameRecord[] } | null) => {
+      getUserByUsername(targetUsername)
+        .then((data) => {
           if (!active) return;
           setFetchedProfile(data?.user ?? null);
           setGames(data?.games || []);
@@ -155,17 +162,14 @@ function ProfileInner() {
         });
     } else if (currentUser) {
       Promise.all([
-        fetch(`/api/games?userId=${currentUser.id}&limit=25`, { cache: "no-store" })
-          .then((r) => r.json())
-          .catch(() => ({ games: [] })),
-        fetch("/api/friends", { cache: "no-store" })
-          .then((r) => (r.ok ? r.json() : { friends: [] }))
-          .catch(() => ({ friends: [] })),
+        getGamesList({ userId: currentUser.id, limitCount: 25, viewerUid: currentUser.id })
+          .catch(() => []),
+        getFriendsList(currentUser.id).catch(() => []),
       ])
-        .then(([gamesData, friendsData]: [{ games?: GameRecord[] }, { friends?: FriendRecord[] }]) => {
+        .then(([gamesData, friendsData]) => {
           if (!active) return;
-          setGames(Array.isArray(gamesData.games) ? gamesData.games : []);
-          setFriends(Array.isArray(friendsData.friends) ? friendsData.friends : []);
+          setGames(gamesData);
+          setFriends(friendsData);
         })
         .finally(() => {
           if (active) setLoadedKey(fetchKey);
@@ -241,40 +245,29 @@ function ProfileInner() {
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!currentUser) return;
     setSaving(true);
     try {
-      const res = await fetch("/api/profile", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          display_name: displayInput,
-          bio: bioInput,
-          avatar_color: colorInput,
-          country: countryInput,
-        }),
+      const updated = await updateMyProfile(currentUser, {
+        display_name: displayInput,
+        bio: bioInput,
+        avatar_color: colorInput,
+        country: countryInput,
       });
-      if (res.ok) {
-        const data = (await res.json()) as { user: UserRecord };
-        setUser(data.user);
-        setEditing(false);
-      }
+      setUser(updated);
+      setEditing(false);
     } finally {
       setSaving(false);
     }
   };
 
   const handleAddFriend = async () => {
-    if (!profile || isOwnProfile) return;
-    const res = await fetch("/api/friends", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: profile.username }),
-    });
+    if (!profile || isOwnProfile || !currentUser) return;
+    const res = await addFriendByUsername(currentUser, profile.username);
     if (res.ok) {
       setFriendAddedMsg("Added to Friends");
     } else {
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      setFriendAddedMsg(data.error || "Could not add friend");
+      setFriendAddedMsg(res.error || "Could not add friend");
     }
   };
 
@@ -283,11 +276,7 @@ function ProfileInner() {
     setGames((prev) =>
       prev.map((row) => (row.id === g.id ? { ...row, is_favorite: nextFav } : row))
     );
-    await fetch("/api/games", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ gameId: g.id, favorite: nextFav }),
-    }).catch(() => {});
+    await toggleFavoriteGame(g.id, nextFav, currentUser?.id ?? null).catch(() => {});
   };
 
   if (loading) {

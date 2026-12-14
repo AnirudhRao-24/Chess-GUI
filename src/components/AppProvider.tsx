@@ -1,9 +1,18 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { UserRecord } from "@/lib/db";
+import { UserRecord } from "@/types/models";
 import { BoardThemeId } from "@/lib/themes";
-import { signOutFirebaseIfActive } from "@/lib/firebase";
+import {
+  getFirebaseAuth,
+  isFirebaseConfigured,
+  signOutFirebaseIfActive,
+  subscribeFirebaseAuthState,
+} from "@/lib/firebase";
+import {
+  ensureUserProfileFromFirebase,
+  getUserProfileByUid,
+} from "@/lib/firestore-db";
 
 export type PieceStyleId = "neo" | "classic" | "wood";
 export type CoordsMode = "inside" | "outside" | "none";
@@ -87,11 +96,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshUser = useCallback(async () => {
     try {
-      const res = await fetch("/api/auth/me", { cache: "no-store" });
-      if (res.ok) {
-        const data = (await res.json()) as { user: UserRecord | null };
-        setUser(data.user);
+      if (!isFirebaseConfigured()) {
+        setUser(null);
+        return;
       }
+      const fbUser = getFirebaseAuth().currentUser;
+      if (!fbUser) {
+        setUser(null);
+        return;
+      }
+      const profile =
+        (await getUserProfileByUid(fbUser.uid, fbUser.email)) ||
+        (await ensureUserProfileFromFirebase(fbUser));
+      setUser(profile);
     } catch {
       // ignore
     } finally {
@@ -101,15 +118,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let active = true;
-    fetch("/api/auth/me", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { user: UserRecord | null } | null) => {
-        if (active && data) setUser(data.user);
-      })
-      .catch(() => {})
-      .finally(() => {
+    const unsubscribe = subscribeFirebaseAuthState(async (fbUser) => {
+      try {
+        if (!active) return;
+        if (!fbUser) {
+          setUser(null);
+          return;
+        }
+        const profile = await ensureUserProfileFromFirebase(fbUser);
+        if (active) setUser(profile);
+      } catch {
+        // ignore offline profile fetch failure
+      } finally {
         if (active) setLoadingUser(false);
-      });
+      }
+    });
 
     queueMicrotask(() => {
       try {
@@ -146,6 +169,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       active = false;
+      unsubscribe();
     };
   }, []);
 
@@ -200,7 +224,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     await signOutFirebaseIfActive();
-    await fetch("/api/auth/logout", { method: "POST" });
     setUser(null);
   }, []);
 

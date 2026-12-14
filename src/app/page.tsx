@@ -24,7 +24,8 @@ import {
 } from "@/components/ChessIcons";
 import { useApp } from "@/components/AppProvider";
 import { getBotById } from "@/lib/bots";
-import { GameRecord, UserRecord } from "@/lib/db";
+import { GameRecord, UserRecord } from "@/types/models";
+import { getGamesList, getLeaderboard } from "@/lib/firestore-db";
 
 const HERO_FEN =
   "r2qkbnr/1pp2ppp/p2p4/4N3/2B1P1b1/2N5/PPPP1PPP/R1BQK2R b KQkq - 0 6";
@@ -48,10 +49,9 @@ export default function HomePage() {
   const [topPlayers, setTopPlayers] = useState<UserRecord[]>([]);
 
   useEffect(() => {
-    fetch("/api/leaderboard?category=rapid", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((data: { players?: UserRecord[] }) => {
-        if (data.players) setTopPlayers(data.players.slice(0, 4));
+    getLeaderboard("rapid")
+      .then((players) => {
+        if (players.length > 0) setTopPlayers(players.slice(0, 4));
       })
       .catch(() => {});
   }, []);
@@ -59,10 +59,9 @@ export default function HomePage() {
   useEffect(() => {
     if (!user) return;
     let active = true;
-    fetch(`/api/games?userId=${user.id}&limit=8`, { cache: "no-store" })
-      .then((r) => r.json())
-      .then((data: { games?: GameRecord[] }) => {
-        if (active && Array.isArray(data.games)) setUserGames(data.games);
+    getGamesList({ userId: user.id, limitCount: 8, viewerUid: user.id })
+      .then((games) => {
+        if (active) setUserGames(games);
       })
       .catch(() => {});
     return () => {

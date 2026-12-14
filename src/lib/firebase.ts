@@ -2,12 +2,23 @@ import { FirebaseApp, getApps, initializeApp } from "firebase/app";
 import {
   Auth,
   GoogleAuthProvider,
+  User as FirebaseUser,
+  createUserWithEmailAndPassword,
   getAuth,
   getRedirectResult,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
   signOut,
 } from "firebase/auth";
+import {
+  Firestore,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from "firebase/firestore";
 
 export interface FirebasePublicConfig {
   apiKey: string;
@@ -46,24 +57,82 @@ export function isFirebaseConfigured(): boolean {
 
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
+let cachedDb: Firestore | null = null;
 
-export function getFirebaseAuth(): Auth {
+export function getFirebaseApp(): FirebaseApp {
   const config = getFirebasePublicConfig();
   if (!config) {
     throw new Error("FIREBASE_NOT_CONFIGURED");
   }
-
   if (!cachedApp) {
     cachedApp = getApps().length > 0 ? getApps()[0] : initializeApp(config);
   }
+  return cachedApp;
+}
+
+export function getFirebaseAuth(): Auth {
+  const app = getFirebaseApp();
   if (!cachedAuth) {
-    cachedAuth = getAuth(cachedApp);
+    cachedAuth = getAuth(app);
   }
   return cachedAuth;
 }
 
+/**
+ * Initializes Cloud Firestore with offline IndexedDB persistence for seamless mobile/APK play.
+ */
+export function getFirebaseDb(): Firestore {
+  const app = getFirebaseApp();
+  if (!cachedDb) {
+    try {
+      cachedDb =
+        typeof window !== "undefined"
+          ? initializeFirestore(app, {
+              localCache: persistentLocalCache({
+                tabManager: persistentMultipleTabManager(),
+              }),
+            })
+          : getFirestore(app);
+    } catch {
+      cachedDb = getFirestore(app);
+    }
+  }
+  return cachedDb;
+}
+
+export function usernameToSyntheticEmail(username: string): string {
+  const clean = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, "");
+  return `${clean}@users.chessclone.app`;
+}
+
+export async function signUpWithUsernamePassword(
+  username: string,
+  password: string
+): Promise<FirebaseUser> {
+  const auth = getFirebaseAuth();
+  const cred = await createUserWithEmailAndPassword(
+    auth,
+    usernameToSyntheticEmail(username),
+    password
+  );
+  return cred.user;
+}
+
+export async function signInWithUsernamePassword(
+  username: string,
+  password: string
+): Promise<FirebaseUser> {
+  const auth = getFirebaseAuth();
+  const cred = await signInWithEmailAndPassword(
+    auth,
+    usernameToSyntheticEmail(username),
+    password
+  );
+  return cred.user;
+}
+
 export async function signInWithFirebaseGoogle(): Promise<{
-  idToken: string;
+  firebaseUser: FirebaseUser;
   uid: string;
   email: string | null;
   displayName: string | null;
@@ -74,10 +143,8 @@ export async function signInWithFirebaseGoogle(): Promise<{
   provider.setCustomParameters({ prompt: "select_account" });
 
   const result = await signInWithPopup(auth, provider);
-  const idToken = await result.user.getIdToken();
-
   return {
-    idToken,
+    firebaseUser: result.user,
     uid: result.user.uid,
     email: result.user.email,
     displayName: result.user.displayName,
@@ -93,7 +160,7 @@ export async function startFirebaseGoogleRedirect(): Promise<void> {
 }
 
 export async function consumeFirebaseRedirectSignIn(): Promise<{
-  idToken: string;
+  firebaseUser: FirebaseUser;
   uid: string;
   email: string | null;
   displayName: string | null;
@@ -103,9 +170,8 @@ export async function consumeFirebaseRedirectSignIn(): Promise<{
   try {
     const result = await getRedirectResult(getFirebaseAuth());
     if (!result?.user) return null;
-    const idToken = await result.user.getIdToken();
     return {
-      idToken,
+      firebaseUser: result.user,
       uid: result.user.uid,
       email: result.user.email,
       displayName: result.user.displayName,
@@ -114,6 +180,16 @@ export async function consumeFirebaseRedirectSignIn(): Promise<{
   } catch {
     return null;
   }
+}
+
+export function subscribeFirebaseAuthState(
+  callback: (user: FirebaseUser | null) => void
+): () => void {
+  if (!isFirebaseConfigured()) {
+    callback(null);
+    return () => {};
+  }
+  return onAuthStateChanged(getFirebaseAuth(), callback);
 }
 
 export async function signOutFirebaseIfActive(): Promise<void> {

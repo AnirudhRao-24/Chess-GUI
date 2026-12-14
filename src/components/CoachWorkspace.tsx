@@ -27,10 +27,12 @@ import type { EngineMoveResult } from "@/lib/engine";
 import {
   RichGameSummary,
   autoReviewFinishedGame,
+  evaluateHintPosition,
   patchGameAccuracy,
-  requestServerBotMove,
+  requestClientBotMove,
   saveCachedGameReview,
 } from "@/lib/stockfish-review";
+import { saveGameRecord } from "@/lib/firestore-db";
 
 interface CoachLevel {
   id: string;
@@ -178,7 +180,7 @@ export function CoachWorkspace() {
   const [gameStatus, setGameStatus] = useState<"active" | "finished">("active");
   const [result, setResult] = useState<"1-0" | "0-1" | "1/2-1/2" | null>(null);
   const [termination, setTermination] = useState<string | null>(null);
-  const [savedGameId, setSavedGameId] = useState<number | null>(null);
+  const [savedGameId, setSavedGameId] = useState<string | null>(null);
   const [premove, setPremove] = useState<PremoveSpec | null>(null);
   const [postGameReview, setPostGameReview] = useState<RichGameSummary | null>(null);
   const [postGameReviewLoading, setPostGameReviewLoading] = useState(false);
@@ -223,10 +225,8 @@ export function CoachWorkspace() {
       const humanName = user?.display_name || "Guest";
       const humanRating = user?.rapid_rating ?? 300;
       try {
-        const res = await fetch("/api/games", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+        const res = await saveGameRecord(
+          {
             whiteName: hColor === "w" ? humanName : "Coach David",
             blackName: hColor === "b" ? humanName : "Coach David",
             whiteRating: hColor === "w" ? humanRating : activeLevel.rating,
@@ -241,12 +241,10 @@ export function CoachWorkspace() {
             openingName: op.name,
             humanColor: hColor,
             rated: false,
-          }),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { game?: { id: number } };
-          if (data.game?.id) setSavedGameId(data.game.id);
-        }
+          },
+          user
+        );
+        if (res.game?.id) setSavedGameId(res.game.id);
       } catch {
         // ignore network persistence errors
       }
@@ -335,7 +333,7 @@ export function CoachWorkspace() {
       setCoachThinking(true);
       const fenSnapshot = chessRef.current.fen();
 
-      void requestServerBotMove(fenSnapshot, level.rating, level.blunderRate).then(
+      void requestClientBotMove(fenSnapshot, level.rating, level.blunderRate).then(
         (serverRes) => {
           if (pendingBotRef.current !== reqId) return;
           if (serverRes) {
@@ -545,13 +543,8 @@ export function CoachWorkspace() {
     pendingHintRef.current = reqId;
     const fenSnapshot = chessRef.current.fen();
 
-    void fetch("/api/analyze", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fen: fenSnapshot, depth: 12, multiPv: 1 }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((res: { bestFrom?: string; bestTo?: string; bestSan?: string } | null) => {
+    void evaluateHintPosition(fenSnapshot, 12)
+      .then((res) => {
         if (pendingHintRef.current !== reqId) return;
         if (res?.bestFrom && res?.bestTo) {
           pendingHintRef.current = null;

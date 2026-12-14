@@ -33,7 +33,7 @@ import {
   MedalBadgeIcon,
   RapidClockIcon,
 } from "@/components/ChessIcons";
-import { FriendRecord, GameRecord, UserRecord } from "@/lib/db";
+import { FriendRecord, GameRecord, UserRecord } from "@/types/models";
 
 export interface LobbyActiveRoom {
   code: string;

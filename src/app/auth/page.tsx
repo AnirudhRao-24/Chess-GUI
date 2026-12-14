@@ -4,14 +4,19 @@ import React, { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Crown, Lock, User as UserIcon } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
-import { UserRecord } from "@/lib/db";
 import { COUNTRY_OPTIONS, detectBrowserCountry } from "@/lib/country";
 import {
   consumeFirebaseRedirectSignIn,
   isFirebaseConfigured,
   signInWithFirebaseGoogle,
+  signInWithUsernamePassword,
+  signUpWithUsernamePassword,
   startFirebaseGoogleRedirect,
 } from "@/lib/firebase";
+import {
+  ensureUserProfileFromFirebase,
+  isUsernameAvailable,
+} from "@/lib/firestore-db";
 
 function AuthFormInner() {
   const router = useRouter();
@@ -42,17 +47,11 @@ function AuthFormInner() {
       .then(async (fbResult) => {
         if (!active || !fbResult) return;
         setGoogleSubmitting(true);
-        const res = await fetch("/api/auth/firebase", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            idToken: fbResult.idToken,
-            country: detectBrowserCountry(),
-          }),
+        const profile = await ensureUserProfileFromFirebase(fbResult.firebaseUser, {
+          country: detectBrowserCountry(),
         });
-        const data = (await res.json()) as { user?: UserRecord; error?: string };
-        if (active && res.ok && data.user) {
-          setUser(data.user);
+        if (active) {
+          setUser(profile);
           await refreshUser();
           router.push("/");
         }
@@ -77,31 +76,62 @@ function AuthFormInner() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (!isFirebaseConfigured()) {
+      setError("Firebase is not configured. Check your NEXT_PUBLIC_FIREBASE_* settings.");
+      return;
+    }
+
+    const cleanUsername = username.trim();
+    if (!/^[a-zA-Z0-9_]{3,20}$/.test(cleanUsername)) {
+      setError("Username must be 3-20 characters (letters, numbers, underscore).");
+      return;
+    }
+    if (mode === "register" && password.length < 8) {
+      setError("Password must be at least 8 characters.");
+      return;
+    }
+
     setSubmitting(true);
-
     try {
-      const endpoint = mode === "register" ? "/api/auth/register" : "/api/auth/login";
-      const payload =
-        mode === "register"
-          ? { username, password, displayName: displayName || username, country }
-          : { username, password };
-
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      const data = (await res.json()) as { user?: UserRecord; error?: string };
-      if (!res.ok || !data.user) {
-        setError(data.error || "Authentication failed.");
-        return;
+      if (mode === "register") {
+        const available = await isUsernameAvailable(cleanUsername);
+        if (!available) {
+          setError("That username is already taken.");
+          return;
+        }
+        const fbUser = await signUpWithUsernamePassword(cleanUsername, password);
+        const profile = await ensureUserProfileFromFirebase(fbUser, {
+          preferredUsername: cleanUsername,
+          displayName: displayName.trim() || cleanUsername,
+          country,
+        });
+        setUser(profile);
+        router.push("/");
+      } else {
+        const fbUser = await signInWithUsernamePassword(cleanUsername, password);
+        const profile = await ensureUserProfileFromFirebase(fbUser, {
+          preferredUsername: cleanUsername,
+        });
+        setUser(profile);
+        router.push("/");
       }
-
-      setUser(data.user);
-      router.push("/");
-    } catch {
-      setError("Network error. Please try again.");
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || "";
+      if (code === "auth/email-already-in-use") {
+        setError("That username is already registered.");
+      } else if (
+        code === "auth/invalid-credential" ||
+        code === "auth/wrong-password" ||
+        code === "auth/user-not-found"
+      ) {
+        setError("Invalid username or password.");
+      } else if (code === "auth/weak-password") {
+        setError("Password must be at least 8 characters.");
+      } else if (code === "auth/network-request-failed") {
+        setError("Network error. Please check your internet connection.");
+      } else {
+        setError("Authentication failed. Ensure Email/Password sign-in is enabled in Firebase Authentication.");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -111,7 +141,7 @@ function AuthFormInner() {
     setError(null);
     if (!isFirebaseConfigured()) {
       setError(
-        "Firebase is not configured yet. Set NEXT_PUBLIC_FIREBASE_API_KEY, NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN, and NEXT_PUBLIC_FIREBASE_PROJECT_ID in .env.local (or authenticate Firebase CLI to auto-provision)."
+        "Firebase is not configured yet. Set NEXT_PUBLIC_FIREBASE_API_KEY, NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN, and NEXT_PUBLIC_FIREBASE_PROJECT_ID."
       );
       return;
     }
@@ -119,22 +149,10 @@ function AuthFormInner() {
     setGoogleSubmitting(true);
     try {
       const fbResult = await signInWithFirebaseGoogle();
-      const res = await fetch("/api/auth/firebase", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          idToken: fbResult.idToken,
-          country: detectBrowserCountry(),
-        }),
+      const profile = await ensureUserProfileFromFirebase(fbResult.firebaseUser, {
+        country: detectBrowserCountry(),
       });
-
-      const data = (await res.json()) as { user?: UserRecord; error?: string };
-      if (!res.ok || !data.user) {
-        setError(data.error || "Failed to verify Google sign-in with server.");
-        return;
-      }
-
-      setUser(data.user);
+      setUser(profile);
       await refreshUser();
       router.push("/");
     } catch (err: unknown) {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Chess, Color, PieceSymbol, Square } from "chess.js";
 import { ChessPiece } from "./ChessPiece";
 import { BOARD_THEMES, BoardThemeId } from "@/lib/themes";
@@ -94,6 +94,24 @@ export const ChessBoard = React.memo(function ChessBoard({
   const [userArrows, setUserArrows] = useState<BoardArrow[]>([]);
   const rightDragStartRef = useRef<string | null>(null);
   const [draggingFrom, setDraggingFrom] = useState<Square | null>(null);
+  const suppressNextClickRef = useRef(false);
+  const touchCleanupRef = useRef<(() => void) | null>(null);
+  const tryMoveRef = useRef<(from: Square, to: Square) => void>(() => {});
+  const [touchDrag, setTouchDrag] = useState<{
+    from: Square;
+    over: Square | null;
+    type: PieceSymbol;
+    color: Color;
+    clientX: number;
+    clientY: number;
+    size: number;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      touchCleanupRef.current?.();
+    };
+  }, []);
 
   const chess = useMemo(() => {
     try {
@@ -171,8 +189,81 @@ export const ChessBoard = React.memo(function ChessBoard({
     setMarkedSquares(new Set());
     setUserArrows([]);
   };
+  tryMoveRef.current = tryMove;
+
+  const startTouchPieceDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    fromSq: Square,
+    pieceType: PieceSymbol,
+    pieceColor: Color
+  ) => {
+    if (e.pointerType !== "touch") return;
+    touchCleanupRef.current?.();
+
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const dragSize = Math.max(42, Math.round(rect.width * 1.15));
+    let active = false;
+
+    const getSquareAtPoint = (x: number, y: number): Square | null => {
+      const target = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-square]");
+      return (target?.dataset.square as Square | undefined) || null;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleEnd);
+      window.removeEventListener("pointercancel", handleEnd);
+      touchCleanupRef.current = null;
+    };
+
+    const handleMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (!active) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 8) return;
+        active = true;
+        setSelectedSquare(fromSq);
+      }
+      const over = getSquareAtPoint(ev.clientX, ev.clientY);
+      setTouchDrag({
+        from: fromSq,
+        over,
+        type: pieceType,
+        color: pieceColor,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        size: dragSize,
+      });
+    };
+
+    const handleEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      setTouchDrag(null);
+      if (!active) return;
+
+      suppressNextClickRef.current = true;
+      window.setTimeout(() => {
+        suppressNextClickRef.current = false;
+      }, 120);
+
+      if (ev.type === "pointercancel") return;
+      const targetSq = getSquareAtPoint(ev.clientX, ev.clientY);
+      if (targetSq && targetSq !== fromSq) {
+        tryMoveRef.current(fromSq, targetSq);
+      }
+    };
+
+    touchCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", handleMove, { passive: true });
+    window.addEventListener("pointerup", handleEnd, { passive: true });
+    window.addEventListener("pointercancel", handleEnd, { passive: true });
+  };
 
   const handleSquareClick = (sq: Square) => {
+    if (suppressNextClickRef.current) return;
     if (markedSquares.size > 0 || userArrows.length > 0) {
       setMarkedSquares(new Set());
       setUserArrows([]);
@@ -267,6 +358,7 @@ export const ChessBoard = React.memo(function ChessBoard({
             return (
               <div
                 key={sqName}
+                data-square={sqName}
                 role="button"
                 aria-label={`Square ${sqName}${piece ? ` ${piece.color}${piece.type}` : ""}`}
                 onClick={() => handleSquareClick(sqName)}
@@ -327,6 +419,10 @@ export const ChessBoard = React.memo(function ChessBoard({
                   <div className="absolute inset-0 bg-[#f43f5e]/55 pointer-events-none" />
                 )}
 
+                {touchDrag?.over === sqName && touchDrag.from !== sqName && (
+                  <div className="absolute inset-0 ring-4 ring-inset ring-white/50 pointer-events-none z-20" />
+                )}
+
                 {isKingCheck && (
                   <div
                     className="absolute inset-0 pointer-events-none"
@@ -384,8 +480,16 @@ export const ChessBoard = React.memo(function ChessBoard({
                           ? `${sqName}-${lastMove.from}-${lastMove.to}-${piece.color}${piece.type}`
                           : sqName
                       }
-                      style={moveStyle}
+                      style={{
+                        ...moveStyle,
+                        touchAction: canDragPiece ? "none" : "manipulation",
+                      }}
                       draggable={canDragPiece}
+                      onPointerDown={(e) => {
+                        if (canDragPiece) {
+                          startTouchPieceDrag(e, sqName, piece.type, piece.color);
+                        }
+                      }}
                       onDragStart={(e) => {
                         setDraggingFrom(sqName);
                         setSelectedSquare(sqName);
@@ -395,7 +499,9 @@ export const ChessBoard = React.memo(function ChessBoard({
                       onDragEnd={() => setDraggingFrom(null)}
                       className={`w-[87%] h-[87%] z-10 transition-transform duration-100 hover:scale-[1.04] ${
                         isLanding && pieceAnimations !== "none" ? "chess-piece-glide" : ""
-                      } ${isSelected ? "scale-[1.06] drop-shadow-[0_6px_10px_rgba(0,0,0,0.45)]" : ""}`}
+                      } ${touchDrag?.from === sqName ? "opacity-25" : ""} ${
+                        isSelected ? "scale-[1.06] drop-shadow-[0_6px_10px_rgba(0,0,0,0.45)]" : ""
+                      }`}
                     >
                       <ChessPiece
                         type={piece.type}
@@ -483,6 +589,25 @@ export const ChessBoard = React.memo(function ChessBoard({
             );
           })}
         </svg>
+      )}
+
+      {/* Floating Piece Ghost during Touch Drag */}
+      {touchDrag && (
+        <div
+          style={{
+            left: touchDrag.clientX,
+            top: touchDrag.clientY - 12,
+            width: touchDrag.size,
+            height: touchDrag.size,
+          }}
+          className="fixed -translate-x-1/2 -translate-y-1/2 pointer-events-none z-50 drop-shadow-[0_10px_18px_rgba(0,0,0,0.65)]"
+        >
+          <ChessPiece
+            type={touchDrag.type}
+            color={touchDrag.color}
+            styleId={pieceStyle}
+          />
+        </div>
       )}
 
       {/* Pawn Promotion Picker Modal */}

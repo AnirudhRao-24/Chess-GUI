@@ -13,6 +13,9 @@ import {
   terminalEvalForFen,
   uciLineToSan,
 } from "@/lib/review-math";
+import { detectOpening } from "@/lib/openings";
+import { validateFenSafe } from "@/lib/security";
+import { saveGameReviewMetrics } from "@/lib/firestore-db";
 import { Chess } from "chess.js";
 
 export type {
@@ -25,9 +28,8 @@ export type {
 export { cpToWinPct, estimateGameRating, evalFromWhiteToWinPct };
 
 /**
- * Client-side interface to Game Review & Live Analysis.
- * Routes through server-side Stockfish 19 Full NNUE (`/api/analyze` & `/api/review`),
- * with local Stockfish WASM worker fallback if offline or unavailable.
+ * 100% Client-Side Full NNUE Stockfish 19 WebAssembly Engine Worker.
+ * Runs directly on the user's phone/APK or browser with zero server calls.
  */
 export class StockfishWasmClient {
   private worker: Worker | null = null;
@@ -35,7 +37,6 @@ export class StockfishWasmClient {
   private initPromise: Promise<void> | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private activeCancelToken = 0;
-  private activeAbortController: AbortController | null = null;
   private evalCache = new Map<string, PositionEvalResult>();
 
   private ensureWorker(): Promise<void> {
@@ -47,17 +48,18 @@ export class StockfishWasmClient {
         reject(new Error("Web Workers unavailable"));
         return;
       }
-      const worker = new Worker("/stockfish/stockfish-19-lite-single.js");
+      const worker = new Worker("/stockfish/stockfish-19-single.js");
       this.worker = worker;
       let uciOk = false;
       const timeout = setTimeout(() => {
-        reject(new Error("Stockfish WASM init timeout"));
-      }, 15000);
+        reject(new Error("Stockfish Full NNUE init timeout"));
+      }, 30000);
 
       const handleInitMsg = (e: MessageEvent) => {
         const line = String(e.data ?? "").trim();
         if (line === "uciok") {
           uciOk = true;
+          worker.postMessage("setoption name Hash value 32");
           worker.postMessage("setoption name MultiPV value 2");
           worker.postMessage("isready");
         } else if (line === "readyok" && uciOk) {
@@ -85,188 +87,307 @@ export class StockfishWasmClient {
 
   public stopSearch(): void {
     this.activeCancelToken++;
-    if (this.activeAbortController) {
-      this.activeAbortController.abort();
-      this.activeAbortController = null;
-    }
     if (this.worker && this.ready) {
       this.worker.postMessage("stop");
     }
   }
 
   public terminate(): void {
-    this.stopSearch();
+    this.activeCancelToken++;
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;
-      this.ready = false;
-      this.initPromise = null;
     }
+    this.ready = false;
+    this.initPromise = null;
   }
 
-  public async evaluatePosition(
-    fen: string,
+  /**
+   * Evaluates a FEN using client-side Stockfish 19 Full NNUE WASM.
+   */
+  public evaluatePosition(
+    rawFen: string,
     depth = 14,
-    opts?: { multiPv?: number; cancelToken?: number }
+    multiPvOrOpts: number | { multiPv?: number } = 2
   ): Promise<PositionEvalResult> {
-    const multiPv = opts?.multiPv ?? 2;
-    const cancelToken = opts?.cancelToken ?? this.activeCancelToken;
+    const multiPv =
+      typeof multiPvOrOpts === "number"
+        ? multiPvOrOpts
+        : (multiPvOrOpts?.multiPv ?? 2);
+    const fenCheck = validateFenSafe(rawFen);
+    if (!fenCheck.ok) {
+      return Promise.reject(new Error(fenCheck.error));
+    }
+    const fen = fenCheck.fen;
+    const clampedDepth = Math.max(4, Math.min(20, Math.round(depth)));
+    const clampedPv = Math.max(1, Math.min(4, Math.round(multiPv)));
 
-    const terminal = terminalEvalForFen(fen, depth);
-    if (terminal) return terminal;
+    const terminal = terminalEvalForFen(fen, clampedDepth);
+    if (terminal) return Promise.resolve(terminal);
 
-    const cacheKey = `${fen}|${depth}|${multiPv}`;
+    const cacheKey = `${fen}|d=${clampedDepth}|pv=${clampedPv}`;
     const cached = this.evalCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) return Promise.resolve(cached);
 
-    try {
-      const controller = new AbortController();
-      this.activeAbortController = controller;
-      const res = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fen, depth, multiPv }),
-        signal: controller.signal,
-      });
-      if (this.activeAbortController === controller) {
-        this.activeAbortController = null;
-      }
-      if (cancelToken !== this.activeCancelToken) {
-        throw new DOMException("Aborted", "AbortError");
-      }
-      if (res.ok) {
-        const data = (await res.json()) as PositionEvalResult;
-        this.cacheResult(cacheKey, data);
-        return data;
-      }
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") {
-        throw err;
-      }
-      // Fall back to browser WASM worker if server endpoint is unreachable
-    }
+    const task = this.queue.then(async (): Promise<PositionEvalResult> => {
+      const again = this.evalCache.get(cacheKey);
+      if (again) return again;
 
-    const task = this.queue.then(() =>
-      this.runWorkerEvalInternal(fen, depth, multiPv, cancelToken)
-    );
-    this.queue = task.catch(() => {});
-    const fallbackRes = await task;
-    this.cacheResult(cacheKey, fallbackRes);
-    return fallbackRes;
-  }
+      await this.ensureWorker();
+      const worker = this.worker!;
+      const board = new Chess(fen);
+      const turn = board.turn();
+      const myToken = this.activeCancelToken;
 
-  private cacheResult(key: string, val: PositionEvalResult): void {
-    if (this.evalCache.size >= 400) {
-      const first = this.evalCache.keys().next().value;
-      if (first) this.evalCache.delete(first);
-    }
-    this.evalCache.set(key, val);
-  }
+      return new Promise<PositionEvalResult>((resolve, reject) => {
+        let bestEvalCp = 0;
+        let bestMateIn: number | undefined;
+        let bestPvUcis: string[] = [];
+        let secondEvalCp: number | undefined;
+        let secondMateIn: number | undefined;
+        let secondPvUcis: string[] = [];
+        let bestDepth = 0;
+        let settled = false;
 
-  private async runWorkerEvalInternal(
-    fen: string,
-    depth: number,
-    multiPv: number,
-    cancelToken?: number
-  ): Promise<PositionEvalResult> {
-    if (cancelToken !== undefined && cancelToken !== this.activeCancelToken) {
-      throw new DOMException("Aborted", "AbortError");
-    }
+        const finish = (bestUci: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          worker.removeEventListener("message", onMsg);
 
-    await this.ensureWorker();
-    const worker = this.worker;
-    if (!worker) throw new Error("Stockfish worker missing");
+          const pvUcis = bestPvUcis.length > 0 ? bestPvUcis : bestUci ? [bestUci] : [];
+          const pvSans = uciLineToSan(fen, pvUcis, 6);
+          const secondSan =
+            secondPvUcis.length > 0 ? uciLineToSan(fen, [secondPvUcis[0]], 1)[0] : undefined;
+          const leadUci = pvUcis[0] ?? bestUci ?? "";
 
-    const chess = new Chess();
-    chess.load(fen);
-    const turn = chess.turn();
+          const result: PositionEvalResult = {
+            fen,
+            depth: bestDepth || clampedDepth,
+            evalCp: bestEvalCp,
+            mateIn: bestMateIn,
+            bestUci: leadUci,
+            bestFrom: leadUci.slice(0, 2),
+            bestTo: leadUci.slice(2, 4),
+            bestSan: pvSans[0] ?? "",
+            pvUcis,
+            pvSans,
+            secondBestEvalCp: secondEvalCp,
+            secondBestMateIn: secondMateIn,
+            secondBestSan: secondSan,
+          };
 
-    const terminal = terminalEvalForFen(fen, depth);
-    if (terminal) return terminal;
-
-    return new Promise<PositionEvalResult>((resolve, reject) => {
-      let bestEvalCp = 0;
-      let bestMateIn: number | undefined;
-      let bestPvUcis: string[] = [];
-      let secondEvalCp: number | undefined;
-      let secondMateIn: number | undefined;
-      let secondPvUcis: string[] = [];
-      let bestDepth = 0;
-      let settled = false;
-
-      const finish = (bestUci: string) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        worker.removeEventListener("message", onMessage);
-
-        const pvUcis = bestPvUcis.length > 0 ? bestPvUcis : bestUci ? [bestUci] : [];
-        const pvSans = uciLineToSan(fen, pvUcis, 6);
-        const secondSan =
-          secondPvUcis.length > 0 ? uciLineToSan(fen, [secondPvUcis[0]], 1)[0] : undefined;
-
-        const leadUci = pvUcis[0] ?? bestUci ?? "";
-        resolve({
-          fen,
-          depth: bestDepth || depth,
-          evalCp: bestEvalCp,
-          mateIn: bestMateIn,
-          bestUci: leadUci,
-          bestFrom: leadUci.slice(0, 2),
-          bestTo: leadUci.slice(2, 4),
-          bestSan: pvSans[0] ?? "",
-          pvUcis,
-          pvSans,
-          secondBestEvalCp: secondEvalCp,
-          secondBestMateIn: secondMateIn,
-          secondBestSan: secondSan,
-        });
-      };
-
-      const timer = setTimeout(() => {
-        worker.postMessage("stop");
-        setTimeout(() => {
-          if (!settled) finish(bestPvUcis[0] ?? "");
-        }, 250);
-      }, 15000);
-
-      const onMessage = (e: MessageEvent) => {
-        const line = String(e.data ?? "").trim();
-        const parsed = parseUciInfoLine(line, turn);
-        if (parsed) {
-          if (parsed.pvNum === 1) {
-            bestDepth = parsed.depth;
-            bestEvalCp = parsed.evalWhite;
-            bestMateIn = parsed.mateWhite;
-            bestPvUcis = parsed.pvMoves;
-          } else if (parsed.pvNum === 2) {
-            secondEvalCp = parsed.evalWhite;
-            secondMateIn = parsed.mateWhite;
-            secondPvUcis = parsed.pvMoves;
+          if (this.evalCache.size >= 3000) {
+            const firstKey = this.evalCache.keys().next().value;
+            if (firstKey) this.evalCache.delete(firstKey);
           }
-        } else if (line.startsWith("bestmove ")) {
-          const moveToken = line.split(/\s+/)[1] ?? "";
-          finish(moveToken === "(none)" ? "" : moveToken);
-        }
-      };
+          this.evalCache.set(cacheKey, result);
+          resolve(result);
+        };
 
-      worker.addEventListener("message", onMessage);
-      try {
-        worker.postMessage(`setoption name MultiPV value ${multiPv}`);
+        const timer = setTimeout(() => {
+          worker.postMessage("stop");
+          setTimeout(() => {
+            if (!settled) finish(bestPvUcis[0] ?? "");
+          }, 250);
+        }, 12000);
+
+        const onMsg = (e: MessageEvent) => {
+          if (this.activeCancelToken !== myToken) {
+            worker.postMessage("stop");
+            settled = true;
+            clearTimeout(timer);
+            worker.removeEventListener("message", onMsg);
+            reject(new DOMException("Search cancelled", "AbortError"));
+            return;
+          }
+
+          const line = String(e.data ?? "").trim();
+          const parsed = parseUciInfoLine(line, turn);
+          if (parsed) {
+            if (parsed.pvNum === 1) {
+              bestDepth = parsed.depth;
+              bestEvalCp = parsed.evalWhite;
+              bestMateIn = parsed.mateWhite;
+              bestPvUcis = parsed.pvMoves;
+            } else if (parsed.pvNum === 2) {
+              secondEvalCp = parsed.evalWhite;
+              secondMateIn = parsed.mateWhite;
+              secondPvUcis = parsed.pvMoves;
+            }
+            return;
+          }
+
+          if (line.startsWith("bestmove ")) {
+            const token = line.split(/\s+/)[1] ?? "";
+            finish(token === "(none)" ? "" : token);
+          }
+        };
+
+        worker.addEventListener("message", onMsg);
+        worker.postMessage("setoption name UCI_LimitStrength value false");
+        worker.postMessage("setoption name Skill Level value 20");
+        worker.postMessage(`setoption name MultiPV value ${clampedPv}`);
         worker.postMessage(`position fen ${fen}`);
-        worker.postMessage(`go depth ${depth}`);
-      } catch (err) {
-        clearTimeout(timer);
-        worker.removeEventListener("message", onMessage);
-        reject(err);
-      }
+        const moveCapMs =
+          clampedPv === 1
+            ? clampedDepth >= 16
+              ? 1400
+              : clampedDepth >= 14
+                ? 950
+                : 600
+            : clampedDepth >= 16
+              ? 1600
+              : clampedDepth >= 14
+                ? 1100
+                : 700;
+        worker.postMessage(`go depth ${clampedDepth} movetime ${moveCapMs}`);
+      });
     });
+
+    this.queue = task.catch(() => {});
+    return task;
+  }
+
+  /**
+   * Selects a calibrated bot/coach move using client-side Stockfish 19 Full NNUE.
+   */
+  public pickBotMove(
+    rawFen: string,
+    rating = 1500,
+    blunderRate = 0
+  ): Promise<{
+    uci: string;
+    san: string;
+    from: string;
+    to: string;
+    promotion?: string;
+    evalCp: number;
+  }> {
+    const fenCheck = validateFenSafe(rawFen);
+    if (!fenCheck.ok) {
+      return Promise.reject(new Error(fenCheck.error));
+    }
+    const fen = fenCheck.fen;
+    const chess = new Chess(fen);
+    const legalMoves = chess.moves({ verbose: true });
+    if (legalMoves.length === 0) {
+      return Promise.resolve({ uci: "", san: "", from: "", to: "", evalCp: 0 });
+    }
+
+    if (blunderRate > 0 && Math.random() < Math.min(0.85, blunderRate)) {
+      return this.evaluatePosition(fen, 8, 2).then((evalRes) => {
+        const turn = chess.turn();
+        const nonBest = legalMoves.filter(
+          (m) => `${m.from}${m.to}${m.promotion ?? ""}` !== evalRes.bestUci
+        );
+        const pick =
+          nonBest.length > 0
+            ? nonBest[Math.floor(Math.random() * nonBest.length)]
+            : legalMoves[0];
+        return {
+          uci: `${pick.from}${pick.to}${pick.promotion ?? ""}`,
+          san: pick.san,
+          from: pick.from,
+          to: pick.to,
+          promotion: pick.promotion,
+          evalCp: turn === "w" ? evalRes.evalCp : -evalRes.evalCp,
+        };
+      });
+    }
+
+    const clampedElo = Math.max(1320, Math.min(3190, Math.round(rating)));
+    const useUciElo = rating >= 1320;
+    const skillLevel = useUciElo
+      ? 20
+      : Math.max(0, Math.min(8, Math.round(((rating - 250) / 1070) * 8)));
+    const moveTimeMs = rating >= 2400 ? 320 : rating >= 1600 ? 220 : 140;
+
+    const task = this.queue.then(async () => {
+      await this.ensureWorker();
+      const worker = this.worker!;
+      const turn = chess.turn();
+
+      return new Promise<{
+        uci: string;
+        san: string;
+        from: string;
+        to: string;
+        promotion?: string;
+        evalCp: number;
+      }>((resolve) => {
+        let evalCp = 0;
+        let settled = false;
+
+        const finish = (uci: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          worker.removeEventListener("message", onMsg);
+          const match =
+            legalMoves.find((m) => `${m.from}${m.to}${m.promotion ?? ""}` === uci) ??
+            legalMoves[0];
+          resolve({
+            uci: `${match.from}${match.to}${match.promotion ?? ""}`,
+            san: match.san,
+            from: match.from,
+            to: match.to,
+            promotion: match.promotion,
+            evalCp,
+          });
+        };
+
+        const timer = setTimeout(() => {
+          worker.postMessage("stop");
+          setTimeout(() => {
+            if (!settled) finish("");
+          }, 200);
+        }, 6000);
+
+        const onMsg = (e: MessageEvent) => {
+          const line = String(e.data ?? "").trim();
+          const parsed = parseUciInfoLine(line, turn);
+          if (parsed && parsed.pvNum === 1) {
+            evalCp = parsed.evalWhite;
+            return;
+          }
+          if (line.startsWith("bestmove ")) {
+            const token = line.split(/\s+/)[1] ?? "";
+            finish(token === "(none)" ? "" : token);
+          }
+        };
+
+        worker.addEventListener("message", onMsg);
+        worker.postMessage("setoption name MultiPV value 1");
+        if (useUciElo) {
+          worker.postMessage("setoption name UCI_LimitStrength value true");
+          worker.postMessage(`setoption name UCI_Elo value ${clampedElo}`);
+          worker.postMessage("setoption name Skill Level value 20");
+        } else {
+          worker.postMessage("setoption name UCI_LimitStrength value false");
+          worker.postMessage(`setoption name Skill Level value ${skillLevel}`);
+        }
+        worker.postMessage(`position fen ${fen}`);
+        worker.postMessage(`go movetime ${moveTimeMs}`);
+      });
+    });
+
+    this.queue = task.catch(() => {});
+    return task;
   }
 }
 
+let sharedBotClient: StockfishWasmClient | null = null;
+
+function getSharedBotClient(): StockfishWasmClient {
+  if (!sharedBotClient) {
+    sharedBotClient = new StockfishWasmClient();
+  }
+  return sharedBotClient;
+}
+
 /**
- * Full Game Review powered by server-side Stockfish 19 Full NNUE (`/api/review`)
- * with automatic fallback to client WASM Stockfish if needed.
+ * Full Game Review powered 100% client-side by Stockfish 19 Full NNUE WASM.
  */
 export async function reviewGameWithStockfish(
   client: StockfishWasmClient,
@@ -280,91 +401,46 @@ export async function reviewGameWithStockfish(
     isCancelled?: () => boolean;
   }
 ): Promise<RichGameSummary> {
-  const depth = options?.depth ?? 16;
-
-  // Primary path: Server-side Stockfish 19 Full NNUE with real-time NDJSON progress
-  try {
-    const controller = new AbortController();
-    const cancelPoll =
-      typeof window !== "undefined" && options?.isCancelled
-        ? window.setInterval(() => {
-            if (options.isCancelled?.()) controller.abort();
-          }, 150)
-        : null;
-
-    try {
-      const res = await fetch("/api/review", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          pgnOrSans,
-          depth,
-          startFen: options?.startFen,
-          whiteRating: options?.whiteRating,
-          blackRating: options?.blackRating,
-          stream: true,
-        }),
-        signal: controller.signal,
-      });
-
-      if (res.ok && res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let finalSummary: RichGameSummary | null = null;
-
-        while (true) {
-          if (options?.isCancelled?.()) {
-            controller.abort();
-            throw new DOMException("Review cancelled", "AbortError");
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let newline = buffer.indexOf("\n");
-          while (newline !== -1) {
-            const line = buffer.slice(0, newline).trim();
-            buffer = buffer.slice(newline + 1);
-            if (line) {
-              const msg = JSON.parse(line) as
-                | { type: "progress"; done: number; total: number }
-                | { type: "result"; summary: RichGameSummary }
-                | { type: "error"; error: string };
-              if (msg.type === "progress") {
-                options?.onProgress?.(msg.done, msg.total);
-              } else if (msg.type === "result") {
-                finalSummary = msg.summary;
-              } else if (msg.type === "error") {
-                throw new Error(msg.error);
-              }
-            }
-            newline = buffer.indexOf("\n");
-          }
-        }
-
-        if (finalSummary) return finalSummary;
-      }
-    } finally {
-      if (cancelPoll !== null) window.clearInterval(cancelPoll);
-    }
-  } catch (err) {
-    if ((err as Error)?.name === "AbortError") {
-      throw err;
-    }
-    // Fall back to local browser WASM evaluation
-  }
-
-  // Fallback path: local WASM evaluation
+  const depth = Math.max(8, Math.min(18, options?.depth ?? 15));
   const { fens, history } = parseMovesForReview(pgnOrSans, options?.startFen);
-  const evals: PositionEvalResult[] = [];
+  const totalMoves = history.length;
+  const evals: PositionEvalResult[] = new Array(fens.length);
+
+  // Deduplicate repeated FENs while preserving progress updates
+  const cache = new Map<string, PositionEvalResult>();
   for (let i = 0; i < fens.length; i++) {
     if (options?.isCancelled?.()) {
       throw new DOMException("Review cancelled", "AbortError");
     }
-    const res = await client.evaluatePosition(fens[i], depth, { multiPv: 2 });
-    evals.push(res);
-    if (i > 0) {
-      options?.onProgress?.(i, history.length);
+    const existing = cache.get(fens[i]);
+    if (existing) {
+      evals[i] = existing;
+    } else {
+      const res = await client.evaluatePosition(fens[i], depth, 1);
+      cache.set(fens[i], res);
+      evals[i] = res;
+    }
+    options?.onProgress?.(Math.min(totalMoves, i + 1), totalMoves);
+  }
+
+  // Pass 2: MultiPV 2 on non-book positions where top engine move was played (to spot "Great (!)")
+  const opening = detectOpening(history.map((h) => h.san));
+  const bookEndPly = Math.min(14, opening.matchedPlies);
+  for (let i = bookEndPly; i < totalMoves; i++) {
+    if (options?.isCancelled?.()) {
+      throw new DOMException("Review cancelled", "AbortError");
+    }
+    const played = history[i];
+    const uci = `${played.from}${played.to}${played.promotion ?? ""}`;
+    const e = evals[i];
+    if (e && (e.bestUci === uci || e.bestSan === played.san)) {
+      const sub = await client.evaluatePosition(fens[i], Math.max(12, depth - 1), 2);
+      evals[i] = {
+        ...e,
+        secondBestEvalCp: sub.secondBestEvalCp,
+        secondBestMateIn: sub.secondBestMateIn,
+        secondBestSan: sub.secondBestSan,
+      };
     }
   }
 
@@ -379,96 +455,90 @@ export async function reviewGameWithStockfish(
   });
 }
 
-const REVIEW_CACHE_PREFIX = "chessclone_game_review_v7:";
-
-function makeReviewCacheKeys(
-  gameId?: number | string | null,
+function reviewCacheKey(
+  gameId?: string | number | null,
   sans?: string[]
-): string[] {
-  const keys: string[] = [];
-  if (gameId !== null && gameId !== undefined && String(gameId).trim() !== "") {
-    keys.push(`${REVIEW_CACHE_PREFIX}id:${gameId}`);
-  }
+): string | null {
+  if (gameId) return `cc_review_v4_game_${gameId}`;
   if (sans && sans.length > 0) {
-    keys.push(`${REVIEW_CACHE_PREFIX}sans:${sans.join(" ")}`);
+    const joined = sans.join(" ");
+    let hash = 0;
+    for (let i = 0; i < joined.length; i++) {
+      hash = (hash * 31 + joined.charCodeAt(i)) | 0;
+    }
+    return `cc_review_v4_sans_${sans.length}_${hash}`;
   }
-  return keys;
+  return null;
 }
 
 export function getCachedGameReview(
-  gameId?: number | string | null,
+  gameId?: string | number | null,
   sans?: string[]
 ): RichGameSummary | null {
   if (typeof window === "undefined") return null;
-  for (const key of makeReviewCacheKeys(gameId, sans)) {
-    try {
-      const raw = window.sessionStorage.getItem(key);
-      if (raw) {
-        return JSON.parse(raw) as RichGameSummary;
-      }
-    } catch {
-      // ignore storage errors
+  const key = reviewCacheKey(gameId, sans);
+  if (!key) return null;
+  try {
+    const raw = window.sessionStorage.getItem(key) || window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as RichGameSummary;
+    if (parsed && Array.isArray(parsed.moves) && parsed.moves.length > 0) {
+      return parsed;
     }
+  } catch {
+    // ignore storage errors
   }
   return null;
 }
 
 export function saveCachedGameReview(
   summary: RichGameSummary,
-  gameId?: number | string | null,
+  gameId?: string | number | null,
   sans?: string[]
 ): void {
   if (typeof window === "undefined") return;
   const serialized = JSON.stringify(summary);
-  for (const key of makeReviewCacheKeys(gameId, sans)) {
+  const keys = [reviewCacheKey(gameId, undefined), reviewCacheKey(null, sans)].filter(
+    (k): k is string => Boolean(k)
+  );
+  for (const key of keys) {
     try {
-      window.sessionStorage.setItem(key, serialized);
+      window.localStorage.setItem(key, serialized);
     } catch {
-      // ignore quota errors
+      try {
+        window.sessionStorage.setItem(key, serialized);
+      } catch {
+        // ignore quota errors
+      }
     }
   }
 }
 
 export async function patchGameAccuracy(
-  gameId: number,
+  gameId: string,
   summary: RichGameSummary
 ): Promise<void> {
+  await saveGameReviewMetrics(gameId, summary);
+}
+
+/**
+ * Evaluates a position for in-game hints using the shared client-side Full NNUE engine.
+ */
+export async function evaluateHintPosition(
+  fen: string,
+  depth = 12
+): Promise<PositionEvalResult | null> {
   try {
-    const brilliantMoves = summary.moves
-      .filter((m) => m.quality === "Brilliant" || m.quality === "Great")
-      .map((m) => ({
-        ply: m.ply,
-        moveNumber: m.moveNumber,
-        color: m.color,
-        san: m.san,
-        quality: m.quality,
-      }));
-    await fetch(`/api/games/${encodeURIComponent(gameId)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        accuracyWhite: summary.whiteAccuracy,
-        accuracyBlack: summary.blackAccuracy,
-        openingAccWhite: summary.phases.w.opening.accuracy,
-        openingAccBlack: summary.phases.b.opening.accuracy,
-        middlegameAccWhite: summary.phases.w.middlegame.accuracy,
-        middlegameAccBlack: summary.phases.b.middlegame.accuracy,
-        endgameAccWhite: summary.phases.w.endgame.accuracy,
-        endgameAccBlack: summary.phases.b.endgame.accuracy,
-        countsW: summary.counts.w,
-        countsB: summary.counts.b,
-        brilliantMoves,
-      }),
-    });
+    return await getSharedBotClient().evaluatePosition(fen, depth, 1);
   } catch {
-    // ignore network errors
+    return null;
   }
 }
 
 /**
- * Requests a calibrated move from the server-side Stockfish 19 Full NNUE engine.
+ * Requests a calibrated move from the client-side Stockfish 19 Full NNUE WASM engine.
  */
-export async function requestServerBotMove(
+export async function requestClientBotMove(
   fen: string,
   rating: number,
   blunderRate = 0
@@ -481,41 +551,19 @@ export async function requestServerBotMove(
   evalCp: number;
 } | null> {
   try {
-    const res = await fetch("/api/bot-move", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fen, rating, blunderRate }),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      uci?: string;
-      san?: string;
-      from?: string;
-      to?: string;
-      promotion?: string;
-      evalCp?: number;
-    };
-    if (!data.from || !data.to) return null;
-    return {
-      uci: data.uci || `${data.from}${data.to}${data.promotion ?? ""}`,
-      san: data.san || "",
-      from: data.from,
-      to: data.to,
-      promotion: data.promotion,
-      evalCp: data.evalCp ?? 0,
-    };
+    return await getSharedBotClient().pickBotMove(fen, rating, blunderRate);
   } catch {
     return null;
   }
 }
 
 /**
- * Automatically reviews a completed full game (>= 2 plies) using Stockfish 19 Full NNUE,
- * caches the review for instant viewing in /analysis, and persists accuracy to SQLite.
+ * Automatically reviews a completed full game (>= 2 plies) using client-side
+ * Stockfish 19 Full NNUE, caches the review, and persists accuracy to Firestore/local storage.
  */
 export async function autoReviewFinishedGame(params: {
   sans: string[];
-  gameId?: number | null;
+  gameId?: string | null;
   whiteRating?: number | null;
   blackRating?: number | null;
   depth?: number;

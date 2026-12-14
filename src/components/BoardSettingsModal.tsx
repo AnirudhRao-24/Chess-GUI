@@ -64,7 +64,7 @@ function SettingSelect<T extends string>({
       id={id}
       value={value}
       onChange={(e) => onChange(e.target.value as T)}
-      className="w-[215px] h-9 px-3 rounded-[4px] bg-[#363430] border border-white/10 text-[13px] font-medium text-white focus:outline-none focus:border-[#81b64c]"
+      className="w-[150px] sm:w-[215px] shrink-0 h-9 px-3 rounded-[4px] bg-[#363430] border border-white/10 text-[13px] font-medium text-white focus:outline-none focus:border-[#81b64c]"
     >
       {options.map((opt) => (
         <option key={opt.value} value={opt.value} className="bg-[#262421] text-white">
