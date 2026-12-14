@@ -22,6 +22,14 @@
           }
         },
         {
+          "client_id": "653817606578-p1teqrhsl7q16plta5jhfhbdo2v38agd.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.chessclone.app",
+            "certificate_hash": "a42d7adcf7f5c11ecd695cc3216983b1564ea803"
+          }
+        },
+        {
           "client_id": "653817606578-3v6j1eoubd0bdf33t4skrqrbo217bbnf.apps.googleusercontent.com",
           "client_type": 3
         }
