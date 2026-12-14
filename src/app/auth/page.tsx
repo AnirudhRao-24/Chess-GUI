@@ -25,7 +25,7 @@ function AuthFormInner() {
   const searchParams = useSearchParams();
   const initialMode = searchParams.get("mode") === "register" ? "register" : "login";
 
-  const { setUser, refreshUser } = useApp();
+  const { user, setUser, refreshUser, logout } = useApp();
   const [mode, setMode] = useState<"login" | "register">(initialMode);
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -238,6 +238,30 @@ function AuthFormInner() {
       {visibleError && (
         <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 text-sm font-medium">
           {visibleError}
+        </div>
+      )}
+
+      {user && (
+        <div className="mb-4 px-3.5 py-3 rounded-lg bg-[#81b64c]/15 border border-[#81b64c]/40 flex items-center justify-between gap-2 text-xs">
+          <div className="text-white/90 min-w-0">
+            Signed in as <strong className="text-white">@{user.username}</strong>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => router.push("/")}
+              className="px-2.5 py-1 rounded bg-[#81b64c] text-white font-bold"
+            >
+              Home
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="px-2.5 py-1 rounded bg-white/10 hover:bg-red-500/25 text-white font-bold"
+            >
+              Log Out
+            </button>
+          </div>
         </div>
       )}
 

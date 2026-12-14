@@ -412,6 +412,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 })}
               </div>
 
+              {isMobile && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    void logout();
+                  }}
+                  className="w-full mt-1 h-9 px-2.5 rounded-[5px] bg-white/[0.06] hover:bg-red-500/20 text-xs font-bold text-white/85 hover:text-red-300 flex items-center justify-center gap-2 transition"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Log Out</span>
+                </button>
+              )}
+
               {/* Desktop Bottom Utility Popovers matching Screenshots 2..5 */}
               {!isMobile && footerPopover === "friends" && (
                 <div className="absolute left-[calc(100%+8px)] bottom-0 w-[300px] bg-[#262421] border border-white/15 rounded-lg shadow-2xl overflow-hidden z-50">

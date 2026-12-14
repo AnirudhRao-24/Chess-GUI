@@ -19,6 +19,7 @@ import {
 } from "firebase/firestore";
 import type { User as FirebaseUser } from "firebase/auth";
 import { BOTS } from "@/lib/bots";
+import { detectBrowserCountry } from "@/lib/country";
 import {
   getFirebaseDb,
   isFirebaseConfigured,
@@ -188,6 +189,8 @@ export async function isUsernameAvailable(username: string): Promise<boolean> {
   return !snap.exists();
 }
 
+const inFlightProfileEnsures = new Map<string, Promise<UserRecord>>();
+
 export async function ensureUserProfileFromFirebase(
   fbUser: FirebaseUser,
   options?: {
@@ -196,81 +199,94 @@ export async function ensureUserProfileFromFirebase(
     country?: string;
   }
 ): Promise<UserRecord> {
-  const db = getFirebaseDb();
-  const userRef = doc(db, "users", fbUser.uid);
-  const existing = await getDoc(userRef);
-  const safePicture = isSafeAvatarUrl(fbUser.photoURL) ? fbUser.photoURL : null;
-
-  if (existing.exists()) {
-    const data = existing.data() as Record<string, unknown>;
-    if (safePicture && data.avatar_url !== safePicture) {
-      await updateDoc(userRef, { avatar_url: safePicture }).catch(() => {});
-      data.avatar_url = safePicture;
-    }
-    return mapUserDoc(fbUser.uid, data, fbUser.email);
+  const inflight = inFlightProfileEnsures.get(fbUser.uid);
+  if (inflight) {
+    return inflight;
   }
 
-  let username = options?.preferredUsername
-    ? sanitizeText(options.preferredUsername, 20)
-    : "";
+  const work = (async (): Promise<UserRecord> => {
+    const db = getFirebaseDb();
+    const userRef = doc(db, "users", fbUser.uid);
+    const existing = await getDoc(userRef);
+    const safePicture = isSafeAvatarUrl(fbUser.photoURL) ? fbUser.photoURL : null;
 
-  if (!username || !/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
-    const seed = fbUser.email
-      ? fbUser.email.split("@")[0]
-      : fbUser.displayName || "player";
-    const base = sanitizeUsernameBase(seed);
-    username = base;
-    for (let i = 0; i < 8; i++) {
-      const checkSnap = await getDoc(doc(db, "usernames", username.toLowerCase()));
-      if (!checkSnap.exists()) break;
-      username = `${base.slice(0, 14)}_${Math.floor(100 + Math.random() * 8999)}`;
+    if (existing.exists()) {
+      const data = existing.data() as Record<string, unknown>;
+      if (safePicture && data.avatar_url !== safePicture) {
+        await updateDoc(userRef, { avatar_url: safePicture }).catch(() => {});
+        data.avatar_url = safePicture;
+      }
+      return mapUserDoc(fbUser.uid, data, fbUser.email);
     }
-  }
 
-  const displayName =
-    sanitizeText(options?.displayName || fbUser.displayName || username, 30) ||
-    username;
-  const rawCountry = sanitizeText(options?.country || "US", 2).toUpperCase();
-  const country = /^[A-Z]{2}$/.test(rawCountry) ? rawCountry : "US";
-  const avatarColor =
-    AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-  const nowIso = new Date().toISOString();
+    let username = options?.preferredUsername
+      ? sanitizeText(options.preferredUsername, 20)
+      : "";
 
-  const newDoc = {
-    username,
-    username_lower: username.toLowerCase(),
-    display_name: displayName,
-    avatar_color: avatarColor,
-    avatar_url: safePicture,
-    role: "user",
-    country,
-    bio: "Chess enthusiast on ChessClone.",
-    rapid_rating: 300,
-    blitz_rating: 300,
-    bullet_rating: 300,
-    puzzle_rating: 300,
-    puzzle_rush_best: 0,
-    games_played: 0,
-    wins: 0,
-    losses: 0,
-    draws: 0,
-    created_at: nowIso,
-  };
+    if (!username || !/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
+      const seed = fbUser.email
+        ? fbUser.email.split("@")[0]
+        : fbUser.displayName || "player";
+      const base = sanitizeUsernameBase(seed);
+      username = base;
+      for (let i = 0; i < 8; i++) {
+        const checkSnap = await getDoc(doc(db, "usernames", username.toLowerCase()));
+        if (!checkSnap.exists()) break;
+        username = `${base.slice(0, 14)}_${Math.floor(100 + Math.random() * 8999)}`;
+      }
+    }
 
-  await setDoc(userRef, newDoc);
-  await setDoc(doc(db, "usernames", username.toLowerCase()), {
-    uid: fbUser.uid,
-    username,
-  }).catch(() => {});
+    const displayName =
+      sanitizeText(options?.displayName || fbUser.displayName || username, 30) ||
+      username;
+    const detectedCountry = detectBrowserCountry();
+    const rawCountry = sanitizeText(options?.country || detectedCountry || "IN", 2).toUpperCase();
+    const country = /^[A-Z]{2}$/.test(rawCountry) ? rawCountry : "IN";
+    const avatarColor =
+      AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
+    const nowIso = new Date().toISOString();
 
-  if (fbUser.email) {
-    await setDoc(doc(db, "users", fbUser.uid, "private", "account"), {
-      email: fbUser.email,
-      updated_at: nowIso,
+    const newDoc = {
+      username,
+      username_lower: username.toLowerCase(),
+      display_name: displayName,
+      avatar_color: avatarColor,
+      avatar_url: safePicture,
+      role: "user",
+      country,
+      bio: "Chess enthusiast on ChessClone.",
+      rapid_rating: 300,
+      blitz_rating: 300,
+      bullet_rating: 300,
+      puzzle_rating: 300,
+      puzzle_rush_best: 0,
+      games_played: 0,
+      wins: 0,
+      losses: 0,
+      draws: 0,
+      created_at: nowIso,
+    };
+
+    await setDoc(userRef, newDoc);
+    await setDoc(doc(db, "usernames", username.toLowerCase()), {
+      uid: fbUser.uid,
+      username,
     }).catch(() => {});
-  }
 
-  return mapUserDoc(fbUser.uid, newDoc, fbUser.email);
+    if (fbUser.email) {
+      await setDoc(doc(db, "users", fbUser.uid, "private", "account"), {
+        email: fbUser.email,
+        updated_at: nowIso,
+      }).catch(() => {});
+    }
+
+    return mapUserDoc(fbUser.uid, newDoc, fbUser.email);
+  })().finally(() => {
+    inFlightProfileEnsures.delete(fbUser.uid);
+  });
+
+  inFlightProfileEnsures.set(fbUser.uid, work);
+  return work;
 }
 
 export async function getUserProfileByUid(

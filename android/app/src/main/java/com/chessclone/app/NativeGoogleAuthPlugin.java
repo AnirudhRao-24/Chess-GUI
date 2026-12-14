@@ -52,11 +52,25 @@ public class NativeGoogleAuthPlugin extends Plugin {
             .build();
 
         GoogleSignInClient client = GoogleSignIn.getClient(activity, gso);
-        // Clear cached Play Services selection so the user always sees the Google account picker
-        client.signOut().addOnCompleteListener(activity, ignored -> {
-            Intent signInIntent = client.getSignInIntent();
-            startActivityForResult(call, signInIntent, "handleGoogleSignInResult");
-        });
+        Intent signInIntent = client.getSignInIntent();
+        startActivityForResult(call, signInIntent, "handleGoogleSignInResult");
+    }
+
+    @PluginMethod
+    public void signOut(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.resolve();
+            return;
+        }
+        String webClientId = resolveWebClientId();
+        GoogleSignInOptions gso = new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestIdToken(webClientId)
+            .requestEmail()
+            .build();
+        GoogleSignIn.getClient(activity, gso)
+            .signOut()
+            .addOnCompleteListener(activity, ignored -> call.resolve());
     }
 
     @ActivityCallback

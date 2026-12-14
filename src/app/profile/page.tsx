@@ -8,6 +8,7 @@ import {
   Edit3,
   Flame,
   Heart,
+  LogOut,
   User as UserIcon,
   UserPlus,
 } from "lucide-react";
@@ -113,7 +114,7 @@ function ProfileInner() {
   const searchParams = useSearchParams();
   const targetUsername = searchParams.get("user");
 
-  const { user: currentUser, loadingUser, setUser, openSettings } = useApp();
+  const { user: currentUser, loadingUser, setUser, openSettings, logout } = useApp();
   const [fetchedProfile, setFetchedProfile] = useState<UserRecord | null>(null);
   const [games, setGames] = useState<GameRecord[]>([]);
   const [friends, setFriends] = useState<FriendRecord[]>([]);
@@ -353,14 +354,24 @@ function ProfileInner() {
 
           <div className="flex items-center gap-2 self-start shrink-0">
             {isOwnProfile && currentUser ? (
-              <button
-                type="button"
-                onClick={handleOpenEdit}
-                className="px-4 py-2 rounded bg-[#3a3734] hover:bg-[#494642] text-xs font-bold text-white flex items-center gap-1.5 transition"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>{editing ? "Cancel" : "Edit Profile"}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleOpenEdit}
+                  className="px-4 py-2 rounded bg-[#3a3734] hover:bg-[#494642] text-xs font-bold text-white flex items-center gap-1.5 transition"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>{editing ? "Cancel" : "Edit Profile"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void logout()}
+                  className="px-3.5 py-2 rounded bg-white/[0.06] hover:bg-red-500/20 text-xs font-bold text-white/85 hover:text-red-300 flex items-center gap-1.5 transition"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Log Out</span>
+                </button>
+              </>
             ) : currentUser ? (
               <button
                 type="button"

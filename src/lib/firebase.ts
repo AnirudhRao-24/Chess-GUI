@@ -22,6 +22,7 @@ interface NativeGoogleAuthPlugin {
     displayName?: string;
     photoUrl?: string;
   }>;
+  signOut(): Promise<void>;
 }
 
 const NativeGoogleAuth = registerPlugin<NativeGoogleAuthPlugin>("NativeGoogleAuth");
@@ -223,6 +224,13 @@ export function subscribeFirebaseAuthState(
 }
 
 export async function signOutFirebaseIfActive(): Promise<void> {
+  if (typeof window !== "undefined" && Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android") {
+    try {
+      await NativeGoogleAuth.signOut();
+    } catch {
+      // ignore native Google sign-out errors
+    }
+  }
   if (!isFirebaseConfigured()) return;
   try {
     await signOut(getFirebaseAuth());
