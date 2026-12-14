@@ -80,12 +80,30 @@ interface AppContextValue {
 }
 
 const STORAGE_KEY_SETTINGS = "chess_board_settings_v1";
+const STORAGE_KEY_USER = "chess_cached_user_v1";
+
+function cacheUserProfile(profile: UserRecord | null) {
+  try {
+    if (profile) {
+      localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(profile));
+    } else {
+      localStorage.removeItem(STORAGE_KEY_USER);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<UserRecord | null>(null);
+  const [user, setUserState] = useState<UserRecord | null>(null);
   const [loadingUser, setLoadingUser] = useState(true);
+
+  const setUser = useCallback((next: UserRecord | null) => {
+    setUserState(next);
+    cacheUserProfile(next);
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [boardSettings, setBoardSettings] = useState<BoardSettingsState>(
     DEFAULT_BOARD_SETTINGS
@@ -114,10 +132,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoadingUser(false);
     }
-  }, []);
+  }, [setUser]);
 
   useEffect(() => {
     let active = true;
+    // Hydrate cached profile and unblock UI buttons immediately
+    queueMicrotask(() => {
+      try {
+        const cachedUserRaw = localStorage.getItem(STORAGE_KEY_USER);
+        if (cachedUserRaw) {
+          const parsedUser = JSON.parse(cachedUserRaw) as UserRecord;
+          if (parsedUser && parsedUser.id && active) {
+            setUserState(parsedUser);
+          }
+        }
+      } catch {
+        // ignore invalid cache
+      } finally {
+        if (active) setLoadingUser(false);
+      }
+    });
+
+    const safetyTimer = setTimeout(() => {
+      if (active) setLoadingUser(false);
+    }, 600);
+
     const unsubscribe = subscribeFirebaseAuthState(async (fbUser) => {
       try {
         if (!active) return;
@@ -169,9 +208,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       active = false;
+      clearTimeout(safetyTimer);
       unsubscribe();
     };
-  }, []);
+  }, [setUser]);
 
   const applyBoardSettings = useCallback((patch: Partial<BoardSettingsState>) => {
     setBoardSettings((prev) => {
@@ -225,7 +265,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     await signOutFirebaseIfActive();
     setUser(null);
-  }, []);
+  }, [setUser]);
 
   return (
     <AppContext.Provider

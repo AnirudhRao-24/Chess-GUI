@@ -1,4 +1,5 @@
 export type BotTier =
+  | "Custom Engine"
   | "New to Chess"
   | "Beginner"
   | "Intermediate"
@@ -46,7 +47,7 @@ export interface BotAppearance {
   accentColor?: string;
   accessory?: AccessoryStyle;
   expression?: ExpressionStyle;
-  specialKind?: "engine";
+  specialKind?: "engine" | "custom_v1";
   engineLevel?: number;
 }
 
@@ -73,6 +74,7 @@ export interface BotProfile {
 }
 
 export const BOT_TIERS: BotTier[] = [
+  "Custom Engine",
   "New to Chess",
   "Beginner",
   "Intermediate",
@@ -506,6 +508,32 @@ export const BOTS: BotProfile[] = [
     true,
     94
   ),
+
+  // Custom User Engine (Anirudh's Pure-Java PeSTO + QSearch Engine)
+  makeBot({
+    id: "anirudh_chess_v1",
+    name: "ANIRUDH CHESS v1",
+    rating: 1467,
+    tier: "Custom Engine",
+    country: "IN",
+    title: "Chess v1",
+    tagline:
+      "Your custom UCI chess engine built from scratch (Iterative Deepening, MVV-LVA, Quiescence Search & Tapered PeSTO Evaluation · 1467 CCRL Blitz Elo).",
+    depth: 7,
+    blunderRate: 0,
+    quiescence: true,
+    startQuote: "ANIRUDH CHESS v1 online (1467 Elo). Show me your best preparation!",
+    appearance: {
+      bgFrom: "#2c2b28",
+      bgTo: "#181715",
+      skin: "#ef4444",
+      hair: "#1f1e1b",
+      hairStyle: "quiff",
+      outfit: "suit",
+      shirtColor: "#991b1b",
+      specialKind: "custom_v1",
+    },
+  }),
 
   // Engine Slider Levels (25 levels)
   ...ENGINE_BOTS,

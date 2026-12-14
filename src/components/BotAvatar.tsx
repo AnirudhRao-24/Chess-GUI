@@ -322,6 +322,30 @@ export const BotAvatar = React.memo(function BotAvatar({ botId, className = "w-1
   const bot = getBotById(botId);
   const app = bot.appearance;
 
+  // Anirudh Custom Engine Avatar (Red Pawn on Charcoal Microchip)
+  if (app.specialKind === "custom_v1") {
+    return (
+      <svg viewBox="0 0 80 80" className={className} aria-label={bot.name}>
+        <rect width="80" height="80" rx="10" fill="#23221f" />
+        <rect x="6" y="6" width="68" height="68" rx="8" fill="#2c2b28" stroke="#dc2626" strokeWidth="2" />
+        <path
+          d="M40 16c-5.2 0-9.3 4.1-9.3 9.2 0 3.3 1.7 6.3 4.3 7.9-2.4.8-4.1 2.2-4.1 3.7 0 1.7 2 3.1 4.7 3.8-2.3 7.5-7 14.2-12.5 19.1-.8.7-1.2 1.7-1.2 2.8v2.7H40V16z"
+          fill="#ef4444"
+        />
+        <path
+          d="M40 16v49.2h18.1v-2.7c0-1.1-.4-2.1-1.2-2.8-5.5-4.9-10.2-11.6-12.5-19.1 2.7-.7 4.7-2.1 4.7-3.8 0-1.5-1.7-2.9-4.1-3.7 2.6-1.6 4.3-4.6 4.3-7.9C49.3 20.1 45.2 16 40 16z"
+          fill="#b91c1c"
+        />
+        <ellipse cx="36.6" cy="22.6" rx="2.8" ry="2.2" fill="#fecaca" opacity="0.7" />
+        <rect x="19" y="63.5" width="42" height="6.5" rx="3" fill="#7f1d1d" />
+        <rect x="49" y="8" width="23" height="15" rx="4" fill="#dc2626" />
+        <text x="60.5" y="18.5" textAnchor="middle" fill="#ffffff" fontSize="9.5" fontWeight="900" fontFamily="system-ui, sans-serif">
+          v1
+        </text>
+      </svg>
+    );
+  }
+
   // Engine CPU Microchip Illustration (Images 4 & 5!)
   if (app.specialKind === "engine") {
     const lvl = app.engineLevel || 16;

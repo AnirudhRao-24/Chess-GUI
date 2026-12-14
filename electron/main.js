@@ -5,6 +5,8 @@ const path = require("path");
 
 const OUT_DIR = path.join(__dirname, "..", "out");
 const PREFERRED_PORT = 43917;
+const MAX_SMALL_CACHE_BYTES = 2 * 1024 * 1024;
+const SMALL_FILE_CACHE = new Map();
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -46,34 +48,54 @@ function resolveOutFile(urlPath) {
     if (!candidate.startsWith(OUT_DIR)) continue;
     try {
       const stat = fs.statSync(candidate);
-      if (stat.isFile()) return candidate;
+      if (stat.isFile()) return { filePath: candidate, size: stat.size };
     } catch {
       // try next candidate
     }
   }
 
   const notFound = path.join(OUT_DIR, "404.html");
-  if (fs.existsSync(notFound)) return notFound;
-  return path.join(OUT_DIR, "index.html");
+  if (fs.existsSync(notFound)) {
+    return { filePath: notFound, size: fs.statSync(notFound).size };
+  }
+  const idx = path.join(OUT_DIR, "index.html");
+  return fs.existsSync(idx) ? { filePath: idx, size: fs.statSync(idx).size } : null;
 }
 
 function startStaticServer() {
   return new Promise((resolve, reject) => {
     const srv = http.createServer((req, res) => {
-      const filePath = resolveOutFile(req.url);
-      if (!filePath || !fs.existsSync(filePath)) {
+      const resolved = resolveOutFile(req.url);
+      if (!resolved) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Not Found");
         return;
       }
 
+      const { filePath, size } = resolved;
       const ext = path.extname(filePath).toLowerCase();
       const mime = MIME_TYPES[ext] || "application/octet-stream";
-      res.writeHead(200, {
+      const isImmutable =
+        ext === ".wasm" || filePath.includes(`${path.sep}_next${path.sep}static${path.sep}`);
+      const headers = {
         "Content-Type": mime,
-        "Cache-Control": ext === ".wasm" ? "public, max-age=31536000, immutable" : "no-cache",
-      });
-      fs.createReadStream(filePath).pipe(res);
+        "Content-Length": size,
+        "Cache-Control": isImmutable ? "public, max-age=31536000, immutable" : "no-cache",
+      };
+
+      if (size <= MAX_SMALL_CACHE_BYTES) {
+        let buf = SMALL_FILE_CACHE.get(filePath);
+        if (!buf) {
+          buf = fs.readFileSync(filePath);
+          SMALL_FILE_CACHE.set(filePath, buf);
+        }
+        res.writeHead(200, headers);
+        res.end(buf);
+        return;
+      }
+
+      res.writeHead(200, headers);
+      fs.createReadStream(filePath, { highWaterMark: 256 * 1024 }).pipe(res);
     });
 
     srv.on("error", (err) => {
@@ -113,12 +135,16 @@ async function createWindow() {
     Menu.setApplicationMenu(null);
   }
 
+  const iconPng = path.join(__dirname, "icon.png");
+
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 960,
     minHeight: 640,
+    show: false,
     title: "ChessClone",
+    icon: fs.existsSync(iconPng) ? iconPng : undefined,
     backgroundColor: "#302e2b",
     autoHideMenuBar: true,
     webPreferences: {
@@ -126,6 +152,19 @@ async function createWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  const revealTimer = setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+  }, 1200);
+
+  mainWindow.once("ready-to-show", () => {
+    clearTimeout(revealTimer);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -147,6 +186,7 @@ async function createWindow() {
   });
 
   mainWindow.on("closed", () => {
+    clearTimeout(revealTimer);
     mainWindow = null;
   });
 

@@ -10,9 +10,9 @@
     "lint": "eslint",
     "cap:sync": "npm run build && npx cap sync android",
     "apk:debug": "cd android && gradlew.bat assembleDebug",
-    "exe:win": "npm run build && electron-builder --win portable --publish never",
-    "exe:linux": "npm run build && electron-builder --linux AppImage --publish never",
-    "exe:mac": "npm run build && electron-builder --mac dmg --publish never"
+    "exe:win": "npm run build && node electron/prepare-stage.mjs && electron-builder --project .electron-app --win nsis --publish never",
+    "exe:linux": "npm run build && node electron/prepare-stage.mjs && electron-builder --project .electron-app --linux AppImage --publish never",
+    "exe:mac": "npm run build && node electron/prepare-stage.mjs && electron-builder --project .electron-app --mac dmg --publish never"
   },
   "build": {
     "appId": "com.chessclone.app",
@@ -20,24 +20,28 @@
     "asar": false,
     "publish": null,
     "directories": {
+      "app": ".electron-app",
       "output": "dist-electron"
     },
-    "files": [
-      "electron/**/*",
-      "out/**/*",
-      "package.json",
-      "!node_modules/**/*"
-    ],
     "win": {
       "target": [
         {
-          "target": "portable",
+          "target": "nsis",
           "arch": ["x64"]
         }
       ],
-      "signAndEditExecutable": false
+      "icon": "electron/icon.ico",
+      "signExecutable": false
     },
-    "portable": {
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "installerIcon": "electron/icon.ico",
+      "uninstallerIcon": "electron/icon.ico",
       "artifactName": "ChessClone.exe"
     },
     "linux": {

@@ -191,7 +191,7 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
 
   // Bot Pre-game vs Active state (matches chess.com/play/computer two-stage panel!)
   const [selectedBotId, setSelectedBotId] = useState<string>(urlBot || "martin");
-  const [expandedTier, setExpandedTier] = useState<BotTier | null>("New to Chess");
+  const [expandedTier, setExpandedTier] = useState<BotTier | null>("Custom Engine");
   const [botOptionsOpen, setBotOptionsOpen] = useState(false);
   const [botChatEnabled, setBotChatEnabled] = useState(true);
   const [botEvalBarEnabled, setBotEvalBarEnabled] = useState(false);
@@ -462,6 +462,22 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     const reqId = `bot-${Date.now()}`;
     pendingBotRef.current = reqId;
     const fenSnapshot = c.fen();
+
+    if (bot.id === "anirudh_chess_v1") {
+      if (workerRef.current) {
+        workerRef.current.postMessage({
+          id: reqId,
+          type: "bestMove",
+          engine: "anirudh-v1",
+          fen: fenSnapshot,
+          depth: bot.depth,
+        });
+      } else {
+        pendingBotRef.current = null;
+        setBotThinking(false);
+      }
+      return;
+    }
 
     void requestClientBotMove(fenSnapshot, bot.rating, bot.blunderRate).then(
       (serverRes) => {

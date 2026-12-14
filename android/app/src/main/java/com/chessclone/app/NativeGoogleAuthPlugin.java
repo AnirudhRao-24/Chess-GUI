@@ -1,25 +1,22 @@
 package com.chessclone.app;
 
 import android.app.Activity;
-import android.os.CancellationSignal;
-import androidx.annotation.NonNull;
-import androidx.credentials.Credential;
-import androidx.credentials.CredentialManager;
-import androidx.credentials.CredentialManagerCallback;
-import androidx.credentials.CustomCredential;
-import androidx.credentials.GetCredentialRequest;
-import androidx.credentials.GetCredentialResponse;
-import androidx.credentials.exceptions.GetCredentialCancellationException;
-import androidx.credentials.exceptions.GetCredentialException;
-import androidx.credentials.exceptions.NoCredentialException;
+import android.content.Intent;
+import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.google.android.libraries.identity.googleid.GetGoogleIdOption;
-import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption;
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
+import com.google.android.gms.auth.api.signin.GoogleSignIn;
+import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
+import com.google.android.gms.auth.api.signin.GoogleSignInClient;
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes;
+import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.common.api.CommonStatusCodes;
+import com.google.android.gms.tasks.Task;
 
 @CapacitorPlugin(name = "NativeGoogleAuth")
 public class NativeGoogleAuthPlugin extends Plugin {
@@ -49,100 +46,52 @@ public class NativeGoogleAuthPlugin extends Plugin {
         }
 
         String webClientId = resolveWebClientId();
-        CredentialManager credentialManager = CredentialManager.create(activity);
-
-        GetSignInWithGoogleOption signInOption = new GetSignInWithGoogleOption.Builder(webClientId)
-            .build();
-        GetCredentialRequest primaryRequest = new GetCredentialRequest.Builder()
-            .addCredentialOption(signInOption)
+        GoogleSignInOptions gso = new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestIdToken(webClientId)
+            .requestEmail()
             .build();
 
-        credentialManager.getCredentialAsync(
-            activity,
-            primaryRequest,
-            new CancellationSignal(),
-            activity.getMainExecutor(),
-            new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
-                @Override
-                public void onResult(GetCredentialResponse result) {
-                    handleCredentialSuccess(call, result);
-                }
-
-                @Override
-                public void onError(@NonNull GetCredentialException err) {
-                    if (err instanceof GetCredentialCancellationException) {
-                        call.reject("USER_CANCELED");
-                        return;
-                    }
-                    if (err instanceof NoCredentialException) {
-                        fallbackToGoogleIdOption(activity, credentialManager, webClientId, call);
-                        return;
-                    }
-                    call.reject(err.getMessage() != null ? err.getMessage() : "Google sign-in failed.");
-                }
-            }
-        );
+        GoogleSignInClient client = GoogleSignIn.getClient(activity, gso);
+        // Clear cached Play Services selection so the user always sees the Google account picker
+        client.signOut().addOnCompleteListener(activity, ignored -> {
+            Intent signInIntent = client.getSignInIntent();
+            startActivityForResult(call, signInIntent, "handleGoogleSignInResult");
+        });
     }
 
-    private void fallbackToGoogleIdOption(
-        Activity activity,
-        CredentialManager credentialManager,
-        String webClientId,
-        PluginCall call
-    ) {
-        GetGoogleIdOption googleIdOption = new GetGoogleIdOption.Builder()
-            .setFilterByAuthorizedAccounts(false)
-            .setServerClientId(webClientId)
-            .build();
-        GetCredentialRequest fallbackRequest = new GetCredentialRequest.Builder()
-            .addCredentialOption(googleIdOption)
-            .build();
+    @ActivityCallback
+    private void handleGoogleSignInResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
 
-        credentialManager.getCredentialAsync(
-            activity,
-            fallbackRequest,
-            new CancellationSignal(),
-            activity.getMainExecutor(),
-            new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
-                @Override
-                public void onResult(GetCredentialResponse result) {
-                    handleCredentialSuccess(call, result);
-                }
-
-                @Override
-                public void onError(@NonNull GetCredentialException err) {
-                    if (err instanceof GetCredentialCancellationException) {
-                        call.reject("USER_CANCELED");
-                        return;
-                    }
-                    call.reject(err.getMessage() != null ? err.getMessage() : "No Google account available.");
-                }
+        Intent data = result.getData();
+        Task<GoogleSignInAccount> task = GoogleSignIn.getSignedInAccountFromIntent(data);
+        try {
+            GoogleSignInAccount account = task.getResult(ApiException.class);
+            String idToken = account != null ? account.getIdToken() : null;
+            if (idToken == null || idToken.trim().isEmpty()) {
+                call.reject("Google account returned without an ID token.");
+                return;
             }
-        );
-    }
 
-    private void handleCredentialSuccess(PluginCall call, GetCredentialResponse result) {
-        Credential credential = result.getCredential();
-        if (
-            credential instanceof CustomCredential &&
-            GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL.equals(credential.getType())
-        ) {
-            try {
-                GoogleIdTokenCredential googleCred = GoogleIdTokenCredential.createFrom(credential.getData());
-                JSObject ret = new JSObject();
-                ret.put("idToken", googleCred.getIdToken());
-                ret.put("email", googleCred.getId());
-                ret.put("displayName", googleCred.getDisplayName());
-                if (googleCred.getProfilePictureUri() != null) {
-                    ret.put("photoUrl", googleCred.getProfilePictureUri().toString());
-                }
-                call.resolve(ret);
-                return;
-            } catch (Exception ex) {
-                call.reject("Failed to parse Google ID token: " + ex.getMessage());
-                return;
+            JSObject ret = new JSObject();
+            ret.put("idToken", idToken);
+            if (account.getEmail() != null) ret.put("email", account.getEmail());
+            if (account.getDisplayName() != null) ret.put("displayName", account.getDisplayName());
+            if (account.getPhotoUrl() != null) ret.put("photoUrl", account.getPhotoUrl().toString());
+            call.resolve(ret);
+        } catch (ApiException ex) {
+            int code = ex.getStatusCode();
+            if (code == GoogleSignInStatusCodes.SIGN_IN_CANCELLED) {
+                call.reject("USER_CANCELED");
+            } else if (code == CommonStatusCodes.DEVELOPER_ERROR) {
+                call.reject(
+                    "Google Sign-In config error (10): APK signing SHA-1 does not match Firebase Android app."
+                );
+            } else if (code == CommonStatusCodes.NETWORK_ERROR) {
+                call.reject("Network error during Google Sign-In. Check internet connection.");
+            } else {
+                call.reject("Google Sign-In failed (code " + code + "): " + ex.getMessage());
             }
         }
-        call.reject("Unexpected credential type returned by Android.");
     }
 }

@@ -55,8 +55,11 @@ jobs:
       - name: Build static export
         run: npm run build
 
-      - name: Package Windows portable EXE
-        run: npx electron-builder --win portable --publish never
+      - name: Stage Electron bundle (zero node_modules bloat)
+        run: node electron/prepare-stage.mjs
+
+      - name: Package Windows fast installer EXE
+        run: npx electron-builder --project .electron-app --win nsis --publish never
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
@@ -104,8 +107,11 @@ jobs:
       - name: Build static export
         run: npm run build
 
+      - name: Stage Electron bundle (zero node_modules bloat)
+        run: node electron/prepare-stage.mjs
+
       - name: Package Linux AppImage
-        run: npx electron-builder --linux AppImage --publish never
+        run: npx electron-builder --project .electron-app --linux AppImage --publish never
 
       - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v4
@@ -153,10 +159,13 @@ jobs:
       - name: Build static export
         run: npm run build
 
+      - name: Stage Electron bundle (zero node_modules bloat)
+        run: node electron/prepare-stage.mjs
+
       - name: Package macOS DMG (Apple Silicon + Intel)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx electron-builder --mac dmg --arm64 --x64 --publish never
+        run: npx electron-builder --project .electron-app --mac dmg --arm64 --x64 --publish never
 
       - name: Upload macOS DMG artifacts
         uses: actions/upload-artifact@v4
