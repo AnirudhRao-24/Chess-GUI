@@ -2,13 +2,64 @@
   "name": "chess-com-clone",
   "version": "0.1.0",
   "private": true,
+  "main": "electron/main.js",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "npx next start",
     "lint": "eslint",
     "cap:sync": "npm run build && npx cap sync android",
-    "apk:debug": "cd android && gradlew.bat assembleDebug"
+    "apk:debug": "cd android && gradlew.bat assembleDebug",
+    "exe:win": "npm run build && electron-builder --win portable",
+    "exe:linux": "npm run build && electron-builder --linux AppImage",
+    "exe:mac": "npm run build && electron-builder --mac dmg"
+  },
+  "build": {
+    "appId": "com.chessclone.app",
+    "productName": "ChessClone",
+    "asar": false,
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "electron/**/*",
+      "out/**/*",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "ChessClone.exe"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": ["x64"]
+        }
+      ],
+      "category": "Game",
+      "artifactName": "ChessClone-linux-${arch}.${ext}"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "category": "public.app-category.board-games",
+      "identity": null,
+      "artifactName": "ChessClone-mac-${arch}.${ext}"
+    }
   },
   "dependencies": {
     "@capacitor/android": "^9.2.0",
@@ -26,6 +77,8 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "eslint": "^10",
     "eslint-config-next": "16.5.1",
     "tailwindcss": "4.3.3",

@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "android/**",
+    "electron/**",
+    "dist-electron/**",
     "public/stockfish/**",
     "next-env.d.ts",
   ]),
