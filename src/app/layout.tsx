@@ -4,9 +4,18 @@ import { AppProvider } from "@/components/AppProvider";
 import { AppShell } from "@/components/AppShell";
 
 export const metadata: Metadata = {
-  title: "Chess.com — Play Chess Online - Free Games",
+  title: "ChessClone — Play Chess Online & Offline",
   description:
-    "Full-stack Chess.com-style web application with online WebSocket multiplayer, personality bots, tournaments, and Game Review.",
+    "Chess.com-style web, desktop, Android, and iPhone PWA with client-side Stockfish 19 Full NNUE, ANIRUDH CHESS v1, online multiplayer, and free stats.",
+  icons: {
+    icon: "/icon.png",
+    apple: "/apple-touch-icon.png",
+  },
+  appleWebApp: {
+    capable: true,
+    title: "ChessClone",
+    statusBarStyle: "black-translucent",
+  },
 };
 
 export const viewport: Viewport = {

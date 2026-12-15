@@ -15,10 +15,12 @@ Prebuilt installers and executables are automatically compiled by GitHub Actions
 | **macOS (Intel)** | [**ChessClone-mac-x64.dmg**](https://github.com/AnirudhRao-24/Chess-GUI/releases/latest/download/ChessClone-mac-x64.dmg) |
 | **Linux (x64 AppImage)** | [**ChessClone-linux-x64.AppImage**](https://github.com/AnirudhRao-24/Chess-GUI/releases/latest/download/ChessClone-linux-x64.AppImage) |
 | **Android** | [**ChessClone.apk**](https://github.com/AnirudhRao-24/Chess-GUI/releases/latest/download/ChessClone.apk) |
+| **iPhone / iPad / Web (PWA)** | [**https://chess-b4386.web.app**](https://chess-b4386.web.app) |
 
 Browse all builds on the [Releases page](https://github.com/AnirudhRao-24/Chess-GUI/releases).
 
 ### Running Prebuilt Apps
+- **iPhone / iPad (PWA):** Open [**https://chess-b4386.web.app**](https://chess-b4386.web.app) in **Safari**, tap **Share → Add to Home Screen** to install with the app icon in full screen.
 - **Windows:** Download `ChessClone.exe` and double-click to launch (click **More info → Run anyway** if SmartScreen prompts for unsigned binaries).
 - **macOS:** Open the `.dmg` matching your chip (`arm64` for Apple Silicon, `x64` for Intel) and drag **ChessClone** into **Applications** (on first launch, right-click → **Open** or allow under **System Settings → Privacy & Security** if Gatekeeper prompts).
 - **Linux:** Make the AppImage executable and run it:

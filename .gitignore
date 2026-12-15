@@ -52,6 +52,9 @@ next-env.d.ts
 /android/app/ci-debug.keystore
 /android/app/src/main/assets/public/
 
+# firebase CLI local hosting cache
+/.firebase/
+
 # electron desktop build artifacts
 /dist-electron/
 /.electron-app/
