@@ -4,6 +4,8 @@ A Chess.com-style chess platform built with **Next.js 16**, **React 19**, **Tail
 
 ---
 
+
+Play live at https://chess-b4386.web.app
 ## Downloads (Windows, macOS, Linux & Android)
 
 Prebuilt installers and executables are automatically compiled by GitHub Actions on every push to `main`:
