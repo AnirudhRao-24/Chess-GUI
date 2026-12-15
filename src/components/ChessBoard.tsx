@@ -28,7 +28,7 @@ interface ChessBoardProps {
   fen: string;
   orientation?: Color;
   interactive?: boolean;
-  allowedColor?: Color | "both";
+  allowedColor?: Color | "both" | "none";
   lastMove?: { from: string; to: string } | null;
   arrows?: BoardArrow[];
   squareBadge?: SquareBadge | null;
@@ -95,6 +95,7 @@ export const ChessBoard = React.memo(function ChessBoard({
   const rightDragStartRef = useRef<string | null>(null);
   const [draggingFrom, setDraggingFrom] = useState<Square | null>(null);
   const suppressNextClickRef = useRef(false);
+  const pointerIsTouchRef = useRef(false);
   const touchCleanupRef = useRef<(() => void) | null>(null);
   const tryMoveRef = useRef<(from: Square, to: Square) => void>(() => {});
   const [touchDrag, setTouchDrag] = useState<{
@@ -132,15 +133,35 @@ export const ChessBoard = React.memo(function ChessBoard({
     !canMoveTurn &&
     (allowedColor === "w" || allowedColor === "b");
 
+  const activeSelectedSquare: Square | null = useMemo(() => {
+    if (!selectedSquare) return null;
+    const p = chess.get(selectedSquare);
+    if (!p) return null;
+    if (canMoveTurn && p.color === turn && (allowedColor === "both" || p.color === allowedColor)) {
+      return selectedSquare;
+    }
+    if (canQueuePremove && p.color === allowedColor) {
+      return selectedSquare;
+    }
+    return null;
+  }, [allowedColor, canMoveTurn, canQueuePremove, chess, selectedSquare, turn]);
+
+  const activePendingPromo = useMemo(() => {
+    if (!pendingPromo || !canMoveTurn) return null;
+    const p = chess.get(pendingPromo.from);
+    if (!p || p.color !== turn) return null;
+    return pendingPromo;
+  }, [canMoveTurn, chess, pendingPromo, turn]);
+
   const legalTargets = useMemo(() => {
     const map = new Map<string, boolean>();
-    if (!selectedSquare || !canMoveTurn) return map;
-    const moves = chess.moves({ square: selectedSquare, verbose: true });
+    if (!activeSelectedSquare || !canMoveTurn) return map;
+    const moves = chess.moves({ square: activeSelectedSquare, verbose: true });
     for (const m of moves) {
       map.set(m.to, Boolean(m.captured));
     }
     return map;
-  }, [chess, selectedSquare, canMoveTurn]);
+  }, [chess, activeSelectedSquare, canMoveTurn]);
 
   const kingInCheckSquare = useMemo(() => {
     if (!inCheck) return null;
@@ -197,7 +218,11 @@ export const ChessBoard = React.memo(function ChessBoard({
     pieceType: PieceSymbol,
     pieceColor: Color
   ) => {
-    if (e.pointerType !== "touch") return;
+    if (e.pointerType !== "touch" && e.pointerType !== "pen") {
+      pointerIsTouchRef.current = false;
+      return;
+    }
+    pointerIsTouchRef.current = true;
     touchCleanupRef.current?.();
 
     const pointerId = e.pointerId;
@@ -273,12 +298,12 @@ export const ChessBoard = React.memo(function ChessBoard({
       if (premove) {
         onPremoveChange(null);
       }
-      if (selectedSquare === sq) {
+      if (activeSelectedSquare === sq) {
         setSelectedSquare(null);
         return;
       }
-      if (selectedSquare) {
-        onPremoveChange({ from: selectedSquare, to: sq });
+      if (activeSelectedSquare) {
+        onPremoveChange({ from: activeSelectedSquare, to: sq });
         setSelectedSquare(null);
         return;
       }
@@ -291,14 +316,14 @@ export const ChessBoard = React.memo(function ChessBoard({
 
     if (!canMoveTurn) return;
 
-    if (selectedSquare === sq) {
+    if (activeSelectedSquare === sq) {
       setSelectedSquare(null);
       return;
     }
 
-    if (selectedSquare && legalTargets.has(sq)) {
+    if (activeSelectedSquare && legalTargets.has(sq)) {
       if (moveMethod !== "drag") {
-        tryMove(selectedSquare, sq);
+        tryMove(activeSelectedSquare, sq);
       }
       return;
     }
@@ -332,7 +357,7 @@ export const ChessBoard = React.memo(function ChessBoard({
             const sqName = `${FILES[fIdx]}${RANKS[rIdx]}` as Square;
             const isLight = (rIdx + fIdx) % 2 === 0;
             const piece = board[rIdx][fIdx];
-            const isSelected = selectedSquare === sqName;
+            const isSelected = activeSelectedSquare === sqName;
             const isLast =
               highlightLastMove &&
               lastMove &&
@@ -491,6 +516,10 @@ export const ChessBoard = React.memo(function ChessBoard({
                         }
                       }}
                       onDragStart={(e) => {
+                        if (pointerIsTouchRef.current) {
+                          e.preventDefault();
+                          return;
+                        }
                         setDraggingFrom(sqName);
                         setSelectedSquare(sqName);
                         e.dataTransfer.setData("text/plain", sqName);
@@ -611,7 +640,7 @@ export const ChessBoard = React.memo(function ChessBoard({
       )}
 
       {/* Pawn Promotion Picker Modal */}
-      {pendingPromo && (
+      {activePendingPromo && (
         <div className="absolute inset-0 bg-black/55 z-40 flex items-center justify-center">
           <div className="bg-[#262421] border border-white/15 rounded-xl p-3 shadow-2xl">
             <p className="text-xs font-bold uppercase tracking-wider text-[#bababa] text-center mb-2">
@@ -622,14 +651,14 @@ export const ChessBoard = React.memo(function ChessBoard({
                 <button
                   key={promoType}
                   onClick={() => {
-                    onMove?.(pendingPromo.from, pendingPromo.to, promoType);
+                    onMove?.(activePendingPromo.from, activePendingPromo.to, promoType);
                     setPendingPromo(null);
                   }}
                   className="w-14 h-14 rounded-lg bg-[#383531] hover:bg-[#81b64c]/30 border border-white/10 p-1.5 transition"
                 >
                   <ChessPiece
                     type={promoType}
-                    color={pendingPromo.color}
+                    color={activePendingPromo.color}
                     styleId={pieceStyle}
                   />
                 </button>

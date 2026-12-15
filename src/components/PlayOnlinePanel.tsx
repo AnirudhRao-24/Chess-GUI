@@ -3,6 +3,7 @@
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import { Chess } from "chess.js";
+import { ChessPiece } from "@/components/ChessPiece";
 import { UserAvatar } from "@/components/UserAvatar";
 import { CountryFlag } from "@/components/CountryFlag";
 import {
@@ -166,6 +167,7 @@ interface PlayOnlinePanelProps {
   ratedMatch: boolean;
   setRatedMatch: (fn: (prev: boolean) => boolean) => void;
   preferredColor: "w" | "b" | "random";
+  setPreferredColor: (c: "w" | "b" | "random") => void;
   recentGames: GameRecord[];
   topPlayers: UserRecord[];
   friends: FriendRecord[];
@@ -177,7 +179,7 @@ interface PlayOnlinePanelProps {
   setJoinCodeInput: (v: string) => void;
   onStartQuickMatch: (tc: string, variant: "standard" | "chess960") => void;
   onCancelMatch: () => void;
-  onCreateRoom: (tc: string, variant: "standard" | "chess960") => void;
+  onCreateRoom: (tc: string, variant: "standard" | "chess960", copyLink?: boolean) => void;
   onJoinRoom: (code: string) => void;
   onAddFriend: (username: string) => Promise<{ ok: boolean; error?: string }>;
 }
@@ -190,6 +192,8 @@ export function PlayOnlinePanel({
   setTimeControl,
   ratedMatch,
   setRatedMatch,
+  preferredColor,
+  setPreferredColor,
   recentGames,
   topPlayers,
   friends,
@@ -487,6 +491,87 @@ export function PlayOnlinePanel({
     </div>
   );
 
+  const renderJoinCodeForm = () => (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (wsConnected && joinCodeInput.trim()) {
+          onJoinRoom(joinCodeInput.trim());
+        }
+      }}
+      className="pt-2 border-t border-white/10 space-y-1.5"
+    >
+      <label
+        htmlFor="join-room-code"
+        className="text-[11px] font-bold uppercase tracking-wider text-white/60 block"
+      >
+        Join by Room Code or Invite Link
+      </label>
+      <div className="flex gap-2">
+        <input
+          id="join-room-code"
+          name="joinRoomCode"
+          type="text"
+          value={joinCodeInput}
+          onChange={(e) => setJoinCodeInput(e.target.value)}
+          placeholder="Code (e.g. CHK492) or Invite Link"
+          className="flex-1 px-3 py-2 rounded-[6px] bg-black/30 border border-white/10 text-xs font-mono text-white focus:outline-none focus:border-[#81b64c]"
+        />
+        <button
+          type="submit"
+          disabled={!wsConnected || !joinCodeInput.trim()}
+          className="chess-btn-secondary px-4 py-2 rounded-[6px] text-xs font-bold disabled:opacity-45"
+        >
+          Join
+        </button>
+      </div>
+    </form>
+  );
+
+  const renderColorPicker = () => (
+    <div className="flex items-center justify-between text-xs font-bold text-white/80">
+      <span>Play As</span>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setPreferredColor("w")}
+          className={`w-8 h-8 rounded-[4px] p-1 bg-[#ebecd0] flex items-center justify-center transition ${
+            preferredColor === "w"
+              ? "outline-2 outline-[#81b64c] outline-offset-1"
+              : "opacity-75 hover:opacity-100"
+          }`}
+          title="Play as White"
+        >
+          <ChessPiece type="k" color="w" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setPreferredColor("random")}
+          className={`w-8 h-8 rounded-[4px] bg-[#666460] text-white font-black text-sm flex items-center justify-center transition ${
+            preferredColor === "random"
+              ? "outline-2 outline-[#81b64c] outline-offset-1"
+              : "opacity-75 hover:opacity-100"
+          }`}
+          title="Random Side"
+        >
+          ?
+        </button>
+        <button
+          type="button"
+          onClick={() => setPreferredColor("b")}
+          className={`w-8 h-8 rounded-[4px] p-1 bg-[#3a3834] border border-white/20 flex items-center justify-center transition ${
+            preferredColor === "b"
+              ? "outline-2 outline-[#81b64c] outline-offset-1"
+              : "opacity-75 hover:opacity-100"
+          }`}
+          title="Play as Black"
+        >
+          <ChessPiece type="k" color="b" />
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="flex flex-col h-full justify-between">
       {/* Top 3 Main Navigation Tabs (New Game | Games | Players) */}
@@ -604,6 +689,8 @@ export function PlayOnlinePanel({
               <MedalBadgeIcon className="w-5 h-5" />
               <span>Tournaments</span>
             </Link>
+
+            {renderJoinCodeForm()}
           </>
         )}
 
@@ -733,6 +820,8 @@ export function PlayOnlinePanel({
               </button>
             </div>
 
+            {renderColorPicker()}
+
             {/* Rating Range (shown for Random opponent, hidden for Search — Matches Images 5 & 12) */}
             {opponentMode !== "Search" && (
               <div className="space-y-1.5">
@@ -792,12 +881,14 @@ export function PlayOnlinePanel({
             <button
               type="button"
               disabled={!wsConnected}
-              onClick={() => onCreateRoom(timeControl, selectedVariant)}
+              onClick={() => onCreateRoom(timeControl, selectedVariant, true)}
               className="chess-btn-secondary w-full h-12 rounded-[10px] text-sm font-bold flex items-center justify-center gap-2"
             >
               <Copy className="w-4 h-4" />
               <span>Challenge Link</span>
             </button>
+
+            {renderJoinCodeForm()}
           </div>
         )}
 
@@ -897,7 +988,7 @@ export function PlayOnlinePanel({
                       <button
                         type="button"
                         disabled={!wsConnected}
-                        onClick={() => onCreateRoom(timeControl, selectedVariant)}
+                        onClick={() => onCreateRoom(timeControl, selectedVariant, true)}
                         className="chess-btn-green px-3 py-1 rounded text-[11px]"
                       >
                         Invite
@@ -908,35 +999,19 @@ export function PlayOnlinePanel({
               )}
             </div>
 
-            <div className="pt-2 border-t border-white/10 space-y-2">
+            <div className="pt-2 border-t border-white/10 space-y-2.5">
+              {renderColorPicker()}
+
               <button
                 type="button"
                 disabled={!wsConnected}
-                onClick={() => onCreateRoom(timeControl, selectedVariant)}
+                onClick={() => onCreateRoom(timeControl, selectedVariant, true)}
                 className="chess-btn-green w-full py-2.5 rounded-[8px] text-sm font-extrabold"
               >
                 Create Challenge Link
               </button>
 
-              <div className="flex gap-2">
-                <input
-                  id="join-room-code"
-                  name="joinRoomCode"
-                  type="text"
-                  value={joinCodeInput}
-                  onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
-                  placeholder="Enter Room Code (e.g. CHK492)"
-                  className="flex-1 px-3 py-2 rounded-[5px] bg-black/30 border border-white/10 text-xs font-mono uppercase text-white focus:outline-none focus:border-[#81b64c]"
-                />
-                <button
-                  type="button"
-                  disabled={!wsConnected || !joinCodeInput.trim()}
-                  onClick={() => onJoinRoom(joinCodeInput.trim())}
-                  className="chess-btn-secondary px-4 py-2 rounded-[5px] text-xs font-bold"
-                >
-                  Join
-                </button>
-              </div>
+              {renderJoinCodeForm()}
             </div>
           </div>
         )}

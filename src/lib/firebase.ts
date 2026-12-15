@@ -223,6 +223,19 @@ export function subscribeFirebaseAuthState(
   return onAuthStateChanged(getFirebaseAuth(), callback);
 }
 
+/**
+ * Waits until Firebase Auth has finished restoring persistence so Firestore
+ * writes never run before request.auth is populated.
+ */
+export async function waitForFirebaseAuthUser(): Promise<FirebaseUser | null> {
+  if (!isFirebaseConfigured()) return null;
+  const auth = getFirebaseAuth();
+  if (typeof auth.authStateReady === "function") {
+    await auth.authStateReady();
+  }
+  return auth.currentUser;
+}
+
 export async function signOutFirebaseIfActive(): Promise<void> {
   if (typeof window !== "undefined" && Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android") {
     try {

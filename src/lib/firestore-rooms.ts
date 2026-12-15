@@ -13,7 +13,7 @@ import {
   updateDoc,
   where,
 } from "firebase/firestore";
-import { getFirebaseDb, isFirebaseConfigured } from "@/lib/firebase";
+import { getFirebaseDb, isFirebaseConfigured, waitForFirebaseAuthUser } from "@/lib/firebase";
 import { detectOpening } from "@/lib/openings";
 import { sanitizeText } from "@/lib/security";
 import type { LobbyActiveRoom, LobbyState } from "@/components/PlayOnlinePanel";
@@ -100,6 +100,9 @@ function generateChess960Fen(): string {
   return `${wRow.toLowerCase()}/pppppppp/8/8/8/8/PPPPPPPP/${wRow} w - - 0 1`;
 }
 
+const PUBLIC_APP_ORIGIN = "https://chess-b4386.web.app";
+const GUEST_STORAGE_KEY = "chessclone_online_guest_id";
+
 function generateRoomCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let out = "";
@@ -109,16 +112,103 @@ function generateRoomCode(): string {
   return out;
 }
 
+/**
+ * Extracts a 4-10 char alphanumeric room code from raw codes ("chk492", "ROOM CHK492")
+ * or full invite URLs ("https://chess-b4386.web.app/play/online/?room=CHK492").
+ */
+export function extractRoomCode(rawInput: string): string {
+  const trimmed = sanitizeText(rawInput, 260);
+  if (!trimmed) return "";
+
+  const urlMatch = trimmed.match(/[?&#]room=([A-Za-z0-9]{4,10})/i);
+  if (urlMatch?.[1]) {
+    return urlMatch[1].toUpperCase();
+  }
+
+  try {
+    if (/^https?:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      const qRoom = parsed.searchParams.get("room");
+      if (qRoom && /^[A-Za-z0-9]{4,10}$/.test(qRoom.trim())) {
+        return qRoom.trim().toUpperCase();
+      }
+    }
+  } catch {
+    // ignore URL parse error and fall back to token scan
+  }
+
+  const normalized = trimmed.replace(/^room\s+/i, "").trim().toUpperCase();
+  if (/^[A-Z0-9]{4,10}$/.test(normalized)) {
+    return normalized;
+  }
+
+  const token = normalized.match(/\b([A-Z0-9]{4,10})\b/);
+  return token?.[1] ?? "";
+}
+
+/**
+ * Builds a shareable invite URL that works even when copied from APK (https://localhost)
+ * or Desktop Electron (http://localhost:PORT) by falling back to the live public origin.
+ */
+export function getShareableOnlineRoomUrl(code: string): string {
+  const cleanCode = extractRoomCode(code) || code.trim().toUpperCase();
+  let origin = PUBLIC_APP_ORIGIN;
+  if (typeof window !== "undefined") {
+    const { protocol, hostname, origin: curOrigin } = window.location;
+    const isLocalHost =
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "0.0.0.0" ||
+      hostname === "10.0.2.2" ||
+      hostname.endsWith(".local");
+    if ((protocol === "https:" || protocol === "http:") && !isLocalHost) {
+      origin = curOrigin;
+    }
+  }
+  return `${origin}/play/online/?room=${encodeURIComponent(cleanCode)}`;
+}
+
+function generateValidGuestId(): string {
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let suffix = "";
+  for (let i = 0; i < 10; i++) {
+    suffix += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `g:${suffix}`;
+}
+
+export function getStoredGuestPlayerKey(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const existing = window.localStorage.getItem(GUEST_STORAGE_KEY);
+    return existing && /^g:[a-z0-9]{6,16}$/.test(existing) ? existing : null;
+  } catch {
+    return null;
+  }
+}
+
 export function getClientPlayerKey(user: UserRecord | null): string {
   if (user) return `u:${user.id}`;
-  if (typeof window === "undefined") return "g:ssr";
-  const storageKey = "chessclone_online_guest_id";
-  let existing = window.localStorage.getItem(storageKey);
-  if (!existing || !/^g:[a-z0-9]{6,16}$/.test(existing)) {
-    existing = `g:${Math.random().toString(36).slice(2, 12)}`;
-    window.localStorage.setItem(storageKey, existing);
+  if (typeof window === "undefined") return "g:ssrid1";
+  try {
+    let existing = window.localStorage.getItem(GUEST_STORAGE_KEY);
+    if (!existing || !/^g:[a-z0-9]{6,16}$/.test(existing)) {
+      existing = generateValidGuestId();
+      window.localStorage.setItem(GUEST_STORAGE_KEY, existing);
+    }
+    return existing;
+  } catch {
+    return generateValidGuestId();
   }
-  return existing;
+}
+
+function clampRoomRating(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 300;
+  return Math.max(100, Math.min(3500, Math.round(raw)));
+}
+
+function nextRoomTimestamp(room: Pick<OnlineRoomDoc, "createdAtMs" | "updatedAtMs">): number {
+  return Math.max(Date.now(), room.createdAtMs || 0, room.updatedAtMs || 0);
 }
 
 export function computeLiveClocks(room: OnlineRoomDoc): {
@@ -212,6 +302,10 @@ export async function createOnlineRoom(params: {
   variant: "standard" | "chess960";
   user: UserRecord | null;
 }): Promise<{ code: string; color: "w" | "b" }> {
+  const fbUser = await waitForFirebaseAuthUser();
+  const authedUser =
+    fbUser && params.user && fbUser.uid === params.user.id ? params.user : null;
+
   const db = getFirebaseDb();
   const tc = TIME_CONTROLS[params.timeControl] ? params.timeControl : "10+0";
   const { baseMs, incMs } = TIME_CONTROLS[tc];
@@ -230,11 +324,14 @@ export async function createOnlineRoom(params: {
   else if (params.preferredColor === "random") assignWhite = Math.random() < 0.5;
 
   const ratingCol = ratingColumnForTimeControl(tc);
+  const playerKey = fbUser ? `u:${fbUser.uid}` : getClientPlayerKey(null);
+  const displayName =
+    authedUser?.display_name || fbUser?.displayName || fbUser?.email?.split("@")[0] || "Host";
   const playerSeat: RoomSeat = {
-    uid: params.user?.id ?? null,
-    playerKey: getClientPlayerKey(params.user),
-    name: sanitizeText(params.user?.display_name || "Host", 30) || "Host",
-    rating: params.user ? params.user[ratingCol] : 300,
+    uid: fbUser?.uid ?? null,
+    playerKey,
+    name: sanitizeText(displayName, 30) || "Host",
+    rating: clampRoomRating(authedUser ? authedUser[ratingCol] : 300),
     remainingMs: baseMs,
     connected: true,
   };
@@ -283,37 +380,63 @@ export async function joinOnlineRoom(
   rawCode: string,
   user: UserRecord | null
 ): Promise<{ ok: true; code: string; color: "w" | "b" | "spectator" } | { ok: false; error: string }> {
-  const code = sanitizeText(rawCode, 10).toUpperCase();
-  if (!code) return { ok: false, error: "Invalid room code." };
+  const code = extractRoomCode(rawCode);
+  if (!code) {
+    return {
+      ok: false,
+      error: "Invalid room code or invite link. Enter the 6-character code or paste the invite link.",
+    };
+  }
+  const fbUser = await waitForFirebaseAuthUser();
+  const authedUser = fbUser && user && fbUser.uid === user.id ? user : null;
   const db = getFirebaseDb();
   const roomRef = doc(db, "rooms", code);
-  const myKey = getClientPlayerKey(user);
+  const myKey = fbUser ? `u:${fbUser.uid}` : getClientPlayerKey(null);
+  const storedGuestKey = getStoredGuestPlayerKey();
 
   try {
     const color = await runTransaction(db, async (tx) => {
       const snap = await tx.get(roomRef);
       if (!snap.exists()) {
-        throw new Error(`Room "${code}" not found.`);
+        throw new Error(`Room "${code}" not found. Check the code or ask your friend for a new invite.`);
       }
       const room = snap.data() as OnlineRoomDoc;
-      if (room.white?.playerKey === myKey) return "w" as const;
-      if (room.black?.playerKey === myKey) return "b" as const;
+      if (
+        room.white?.playerKey === myKey ||
+        (fbUser && room.white?.uid === fbUser.uid) ||
+        (!room.white?.uid && storedGuestKey && room.white?.playerKey === storedGuestKey)
+      ) {
+        return "w" as const;
+      }
+      if (
+        room.black?.playerKey === myKey ||
+        (fbUser && room.black?.uid === fbUser.uid) ||
+        (!room.black?.uid && storedGuestKey && room.black?.playerKey === storedGuestKey)
+      ) {
+        return "b" as const;
+      }
       if (room.status === "finished") {
         throw new Error("This game has already finished.");
       }
+      if (room.white && room.black) {
+        return "spectator" as const;
+      }
 
       const ratingCol = ratingColumnForTimeControl(room.timeControl);
+      const displayName =
+        authedUser?.display_name || fbUser?.displayName || fbUser?.email?.split("@")[0] || "Challenger";
       const joinSeat: RoomSeat = {
-        uid: user?.id ?? null,
+        uid: fbUser?.uid ?? null,
         playerKey: myKey,
-        name: sanitizeText(user?.display_name || "Challenger", 30) || "Challenger",
-        rating: user ? user[ratingCol] : 300,
+        name: sanitizeText(displayName, 30) || "Challenger",
+        rating: clampRoomRating(authedUser ? authedUser[ratingCol] : 300),
         remainingMs: room.baseMs,
         connected: true,
       };
 
+      const nextTs = nextRoomTimestamp(room);
       let assigned: "w" | "b" | "spectator" = "spectator";
-      const updates: Partial<OnlineRoomDoc> = { updatedAtMs: Date.now() };
+      const updates: Partial<OnlineRoomDoc> = { updatedAtMs: nextTs };
       if (!room.white) {
         assigned = "w";
         updates.white = joinSeat;
@@ -329,10 +452,10 @@ export async function joinOnlineRoom(
         updates.chat = [
           ...(room.chat || []).slice(-38),
           {
-            id: `sys-${Date.now()}`,
+            id: `sys-${nextTs}`,
             sender: "System",
-            text: `${nextWhite.name} vs ${nextBlack.name} — Game started!`,
-            ts: Date.now(),
+            text: `${nextWhite.name} (White) vs ${nextBlack.name} (Black) — White moves first!`,
+            ts: nextTs,
           },
         ];
       }
@@ -355,10 +478,11 @@ export async function findOrCreateQuickMatch(params: {
   variant: "standard" | "chess960";
   user: UserRecord | null;
 }): Promise<{ code: string; color: "w" | "b"; waiting: boolean }> {
+  const fbUser = await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
   const tc = TIME_CONTROLS[params.timeControl] ? params.timeControl : "10+0";
   const variant = params.variant === "chess960" ? "chess960" : "standard";
-  const myKey = getClientPlayerKey(params.user);
+  const myKey = fbUser ? `u:${fbUser.uid}` : getClientPlayerKey(null);
   const cutoff = Date.now() - 10 * 60 * 1000;
 
   const q = query(
@@ -431,19 +555,34 @@ async function persistFinishedRoomGame(
 export async function applyMyOnlineEloIfNeeded(
   room: OnlineRoomDoc,
   user: UserRecord | null
-): Promise<void> {
-  if (!user || room.status !== "finished" || !room.result || !room.savedGameId) return;
-  if ((room.moves?.length || 0) < 2) return;
-  if (room.eloAppliedFor?.includes(user.id)) return;
+): Promise<{ applied: boolean; delta: number | null; newRating: number | null }> {
+  if (!user || room.status !== "finished" || !room.result || !room.savedGameId) {
+    return { applied: false, delta: null, newRating: null };
+  }
+  if ((room.moves?.length || 0) < 2) {
+    return { applied: false, delta: null, newRating: null };
+  }
+  if (room.eloAppliedFor?.includes(user.id)) {
+    return { applied: false, delta: null, newRating: null };
+  }
+
+  const fbUser = await waitForFirebaseAuthUser();
+  if (!fbUser || fbUser.uid !== user.id) {
+    return { applied: false, delta: null, newRating: null };
+  }
 
   const isWhite = room.white?.uid === user.id;
   const isBlack = room.black?.uid === user.id;
-  if (!isWhite && !isBlack) return;
+  if (!isWhite && !isBlack) {
+    return { applied: false, delta: null, newRating: null };
+  }
 
   const db = getFirebaseDb();
   const roomRef = doc(db, "rooms", room.code);
 
   try {
+    let appliedDelta: number | null = null;
+    let appliedRating: number | null = null;
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(roomRef);
       if (!snap.exists()) return;
@@ -451,10 +590,10 @@ export async function applyMyOnlineEloIfNeeded(
       if (latest.eloAppliedFor?.includes(user.id)) return;
 
       const ratingCol = ratingColumnForTimeControl(latest.timeControl);
-      const myRating = user[ratingCol];
+      const myRating = clampRoomRating(user[ratingCol]);
       const oppRating = isWhite
-        ? (latest.black?.rating ?? 300)
-        : (latest.white?.rating ?? 300);
+        ? clampRoomRating(latest.black?.rating ?? 300)
+        : clampRoomRating(latest.white?.rating ?? 300);
       const score: 1 | 0.5 | 0 =
         latest.result === "1/2-1/2"
           ? 0.5
@@ -463,7 +602,9 @@ export async function applyMyOnlineEloIfNeeded(
             : 0;
 
       const delta = computeEloDelta(myRating, oppRating, score, 24);
-      const newRating = Math.max(100, myRating + delta);
+      const newRating = Math.max(100, Math.min(3500, myRating + delta));
+      appliedDelta = newRating - myRating;
+      appliedRating = newRating;
 
       tx.update(doc(db, "users", user.id), {
         [ratingCol]: newRating,
@@ -475,6 +616,7 @@ export async function applyMyOnlineEloIfNeeded(
 
       tx.update(roomRef, {
         eloAppliedFor: [...(latest.eloAppliedFor || []), user.id],
+        updatedAtMs: nextRoomTimestamp(latest),
       });
 
       if (latest.savedGameId) {
@@ -483,8 +625,9 @@ export async function applyMyOnlineEloIfNeeded(
         });
       }
     });
+    return { applied: appliedDelta !== null, delta: appliedDelta, newRating: appliedRating };
   } catch {
-    // ignore duplicate/offline conflicts
+    return { applied: false, delta: null, newRating: null };
   }
 }
 
@@ -495,8 +638,9 @@ export async function makeOnlineMove(params: {
   to: string;
   promotion?: PieceSymbol;
 }): Promise<{ ok: boolean; error?: string }> {
+  await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
-  const roomRef = doc(db, "rooms", params.code);
+  const roomRef = doc(db, "rooms", params.code.toUpperCase());
 
   try {
     let finishedPayload: {
@@ -512,9 +656,11 @@ export async function makeOnlineMove(params: {
       if (room.status !== "active") throw new Error("Game is not active");
       if (room.turn !== params.myColor) throw new Error("Not your turn");
 
-      const now = Date.now();
+      const nextTs = nextRoomTimestamp(room);
       const { whiteMs, blackMs } = computeLiveClocks(room);
-      const activeRemaining = params.myColor === "w" ? whiteMs : blackMs;
+      const clampedWhiteMs = Math.max(0, Math.min(1_209_600_000, Math.round(whiteMs)));
+      const clampedBlackMs = Math.max(0, Math.min(1_209_600_000, Math.round(blackMs)));
+      const activeRemaining = params.myColor === "w" ? clampedWhiteMs : clampedBlackMs;
 
       if (room.clockStarted && activeRemaining <= 0) {
         const result = params.myColor === "w" ? "0-1" : "1-0";
@@ -524,9 +670,9 @@ export async function makeOnlineMove(params: {
           result,
           termination: "timeout",
           drawOfferFrom: null,
-          white: room.white ? { ...room.white, remainingMs: whiteMs } : null,
-          black: room.black ? { ...room.black, remainingMs: blackMs } : null,
-          updatedAtMs: now,
+          white: room.white ? { ...room.white, remainingMs: clampedWhiteMs } : null,
+          black: room.black ? { ...room.black, remainingMs: clampedBlackMs } : null,
+          updatedAtMs: nextTs,
         };
         tx.update(roomRef, updatedRoom);
         finishedPayload = { room: updatedRoom, result, termination: "timeout" };
@@ -541,11 +687,11 @@ export async function makeOnlineMove(params: {
       });
       if (!moved) throw new Error("Illegal move");
 
-      let nextWhiteMs = whiteMs;
-      let nextBlackMs = blackMs;
+      let nextWhiteMs = clampedWhiteMs;
+      let nextBlackMs = clampedBlackMs;
       if (room.clockStarted) {
-        if (params.myColor === "w") nextWhiteMs += room.incMs;
-        else nextBlackMs += room.incMs;
+        if (params.myColor === "w") nextWhiteMs = Math.min(1_209_600_000, nextWhiteMs + room.incMs);
+        else nextBlackMs = Math.min(1_209_600_000, nextBlackMs + room.incMs);
       }
 
       const nextMoves = [...(room.moves || []), moved.san];
@@ -571,19 +717,21 @@ export async function makeOnlineMove(params: {
         ...room,
         status,
         fen: chess.fen(),
-        pgn: nextMoves.map((s, idx) => (idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}. ${s}` : s)).join(" "),
+        pgn:
+          nextMoves.map((s, idx) => (idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}. ${s}` : s)).join(" ") ||
+          "*",
         turn: chess.turn(),
         inCheck: chess.inCheck(),
         lastMove: { from: moved.from, to: moved.to },
         moves: nextMoves,
         clockStarted: true,
-        lastMoveAt: now,
+        lastMoveAt: nextTs,
         drawOfferFrom: null,
         result,
         termination,
         white: room.white ? { ...room.white, remainingMs: nextWhiteMs } : null,
         black: room.black ? { ...room.black, remainingMs: nextBlackMs } : null,
-        updatedAtMs: now,
+        updatedAtMs: nextTs,
       };
 
       tx.update(roomRef, updatedRoom);
@@ -613,9 +761,47 @@ export async function makeOnlineMove(params: {
   }
 }
 
-export async function resignOnlineGame(code: string, myColor: Color): Promise<void> {
+export async function claimOnlineTimeout(code: string): Promise<void> {
+  await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
-  const roomRef = doc(db, "rooms", code);
+  const roomRef = doc(db, "rooms", code.toUpperCase());
+  let finished: { room: OnlineRoomDoc; result: "1-0" | "0-1" } | null = null;
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(roomRef);
+    if (!snap.exists()) return;
+    const room = snap.data() as OnlineRoomDoc;
+    if (room.status !== "active" || !room.clockStarted) return;
+    const { whiteMs, blackMs } = computeLiveClocks(room);
+    const activeRemaining = room.turn === "w" ? whiteMs : blackMs;
+    if (activeRemaining > 0) return;
+
+    const result: "1-0" | "0-1" = room.turn === "w" ? "0-1" : "1-0";
+    const updatedRoom: OnlineRoomDoc = {
+      ...room,
+      status: "finished",
+      result,
+      termination: "timeout",
+      drawOfferFrom: null,
+      white: room.white ? { ...room.white, remainingMs: Math.max(0, Math.round(whiteMs)) } : null,
+      black: room.black ? { ...room.black, remainingMs: Math.max(0, Math.round(blackMs)) } : null,
+      updatedAtMs: nextRoomTimestamp(room),
+    };
+    tx.update(roomRef, updatedRoom);
+    finished = { room: updatedRoom, result };
+  }).catch(() => {});
+
+  if (finished) {
+    const f = finished as { room: OnlineRoomDoc; result: "1-0" | "0-1" };
+    const gid = await persistFinishedRoomGame(f.room, f.result, "timeout");
+    if (gid) await updateDoc(roomRef, { savedGameId: gid }).catch(() => {});
+  }
+}
+
+export async function resignOnlineGame(code: string, myColor: Color): Promise<void> {
+  await waitForFirebaseAuthUser();
+  const db = getFirebaseDb();
+  const roomRef = doc(db, "rooms", code.toUpperCase());
   let finished: OnlineRoomDoc | null = null;
   const result: "1-0" | "0-1" = myColor === "w" ? "0-1" : "1-0";
 
@@ -631,9 +817,9 @@ export async function resignOnlineGame(code: string, myColor: Color): Promise<vo
       result,
       termination: "resignation",
       drawOfferFrom: null,
-      white: room.white ? { ...room.white, remainingMs: whiteMs } : null,
-      black: room.black ? { ...room.black, remainingMs: blackMs } : null,
-      updatedAtMs: Date.now(),
+      white: room.white ? { ...room.white, remainingMs: Math.max(0, Math.round(whiteMs)) } : null,
+      black: room.black ? { ...room.black, remainingMs: Math.max(0, Math.round(blackMs)) } : null,
+      updatedAtMs: nextRoomTimestamp(room),
     };
     tx.update(roomRef, finished);
   });
@@ -645,24 +831,40 @@ export async function resignOnlineGame(code: string, myColor: Color): Promise<vo
 }
 
 export async function offerOnlineDraw(code: string, myColor: Color): Promise<void> {
+  await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
-  await updateDoc(doc(db, "rooms", code), {
-    drawOfferFrom: myColor,
-    updatedAtMs: Date.now(),
+  const roomRef = doc(db, "rooms", code.toUpperCase());
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(roomRef);
+    if (!snap.exists()) return;
+    const room = snap.data() as OnlineRoomDoc;
+    if (room.status !== "active") return;
+    tx.update(roomRef, {
+      drawOfferFrom: myColor,
+      updatedAtMs: nextRoomTimestamp(room),
+    });
   }).catch(() => {});
 }
 
 export async function declineOnlineDraw(code: string): Promise<void> {
+  await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
-  await updateDoc(doc(db, "rooms", code), {
-    drawOfferFrom: null,
-    updatedAtMs: Date.now(),
+  const roomRef = doc(db, "rooms", code.toUpperCase());
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(roomRef);
+    if (!snap.exists()) return;
+    const room = snap.data() as OnlineRoomDoc;
+    tx.update(roomRef, {
+      drawOfferFrom: null,
+      updatedAtMs: nextRoomTimestamp(room),
+    });
   }).catch(() => {});
 }
 
 export async function acceptOnlineDraw(code: string, myColor: Color): Promise<void> {
+  await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
-  const roomRef = doc(db, "rooms", code);
+  const roomRef = doc(db, "rooms", code.toUpperCase());
   let finished: OnlineRoomDoc | null = null;
 
   await runTransaction(db, async (tx) => {
@@ -683,9 +885,9 @@ export async function acceptOnlineDraw(code: string, myColor: Color): Promise<vo
       result: "1/2-1/2",
       termination: "agreement",
       drawOfferFrom: null,
-      white: room.white ? { ...room.white, remainingMs: whiteMs } : null,
-      black: room.black ? { ...room.black, remainingMs: blackMs } : null,
-      updatedAtMs: Date.now(),
+      white: room.white ? { ...room.white, remainingMs: Math.max(0, Math.round(whiteMs)) } : null,
+      black: room.black ? { ...room.black, remainingMs: Math.max(0, Math.round(blackMs)) } : null,
+      updatedAtMs: nextRoomTimestamp(room),
     };
     tx.update(roomRef, finished);
   });
@@ -697,8 +899,9 @@ export async function acceptOnlineDraw(code: string, myColor: Color): Promise<vo
 }
 
 export async function voteOnlineRematch(code: string, myColor: Color): Promise<void> {
+  await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
-  const roomRef = doc(db, "rooms", code);
+  const roomRef = doc(db, "rooms", code.toUpperCase());
   await runTransaction(db, async (tx) => {
     const snap = await tx.get(roomRef);
     if (!snap.exists()) return;
@@ -706,12 +909,12 @@ export async function voteOnlineRematch(code: string, myColor: Color): Promise<v
     if (room.status !== "finished") return;
 
     const votes = Array.from(new Set([...(room.rematchVotes || []), myColor]));
+    const nextTs = nextRoomTimestamp(room);
     if (votes.includes("w") && votes.includes("b") && room.white && room.black) {
       const chess =
         room.variant === "chess960"
           ? new Chess(generateChess960Fen())
           : new Chess();
-      const now = Date.now();
       tx.update(roomRef, {
         white: { ...room.black, remainingMs: room.baseMs },
         black: { ...room.white, remainingMs: room.baseMs },
@@ -733,16 +936,16 @@ export async function voteOnlineRematch(code: string, myColor: Color): Promise<v
         chat: [
           ...(room.chat || []).slice(-38),
           {
-            id: `sys-${now}`,
+            id: `sys-${nextTs}`,
             sender: "System",
             text: "Rematch started with swapped colors!",
-            ts: now,
+            ts: nextTs,
           },
         ],
-        updatedAtMs: now,
+        updatedAtMs: nextTs,
       });
     } else {
-      tx.update(roomRef, { rematchVotes: votes, updatedAtMs: Date.now() });
+      tx.update(roomRef, { rematchVotes: votes, updatedAtMs: nextTs });
     }
   });
 }
@@ -754,21 +957,23 @@ export async function sendOnlineChat(
 ): Promise<void> {
   const text = sanitizeText(rawText, 200);
   if (!text) return;
+  await waitForFirebaseAuthUser();
   const db = getFirebaseDb();
-  const roomRef = doc(db, "rooms", code);
+  const roomRef = doc(db, "rooms", code.toUpperCase());
   await runTransaction(db, async (tx) => {
     const snap = await tx.get(roomRef);
     if (!snap.exists()) return;
     const room = snap.data() as OnlineRoomDoc;
+    const nextTs = nextRoomTimestamp(room);
     const nextChat = [
       ...(room.chat || []).slice(-39),
       {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `${nextTs}-${Math.random().toString(36).slice(2, 6)}`,
         sender: sanitizeText(sender, 30) || "Player",
         text,
-        ts: Date.now(),
+        ts: nextTs,
       },
     ];
-    tx.update(roomRef, { chat: nextChat, updatedAtMs: Date.now() });
+    tx.update(roomRef, { chat: nextChat, updatedAtMs: nextTs });
   });
 }

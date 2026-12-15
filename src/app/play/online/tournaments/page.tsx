@@ -449,6 +449,27 @@ export default function TournamentsPage() {
       return;
     }
 
+    const minR = minRating.trim() ? Math.round(Number(minRating)) : null;
+    const maxR = maxRating.trim() ? Math.round(Number(maxRating)) : null;
+    const maxP = maxPlayers.trim() ? Math.round(Number(maxPlayers)) : null;
+
+    if (minR !== null && (!Number.isFinite(minR) || minR < 100 || minR > 3500)) {
+      setErrorMsg("Min Rating must be between 100 and 3500.");
+      return;
+    }
+    if (maxR !== null && (!Number.isFinite(maxR) || maxR < 100 || maxR > 3500)) {
+      setErrorMsg("Max Rating must be between 100 and 3500.");
+      return;
+    }
+    if (minR !== null && maxR !== null && minR > maxR) {
+      setErrorMsg("Min Rating cannot exceed Max Rating.");
+      return;
+    }
+    if (maxP !== null && (!Number.isFinite(maxP) || maxP < 2 || maxP > 500)) {
+      setErrorMsg("Max Players must be between 2 and 500.");
+      return;
+    }
+
     setSubmitting(true);
     setErrorMsg(null);
 
@@ -481,12 +502,12 @@ export default function TournamentsPage() {
           duration: effectiveDuration,
           rated: createKind === "Daily Knockout" ? true : rated,
           pairingLogic: createKind === "Arena" ? pairingLogic : "Swiss-system",
-          rounds: createKind === "Swiss" ? rounds : 1,
-          daysPerMove: createKind === "Daily Knockout" ? daysPerMove : 0,
-          groupSize: createKind === "Daily Knockout" ? groupSize : 0,
-          minRating: minRating ? Number(minRating) : null,
-          maxRating: maxRating ? Number(maxRating) : null,
-          maxPlayers: maxPlayers ? Number(maxPlayers) : null,
+          rounds: createKind === "Swiss" ? rounds : null,
+          daysPerMove: createKind === "Daily Knockout" ? daysPerMove : null,
+          groupSize: createKind === "Daily Knockout" ? groupSize : null,
+          minRating: minR,
+          maxRating: maxR,
+          maxPlayers: maxP,
           setupType,
           startAt: isoStart,
           participantKey: getParticipantKey(),
@@ -1406,8 +1427,8 @@ export default function TournamentsPage() {
                       </label>
                       <input
                         type="number"
-                        min={4}
-                        max={2000}
+                        min={2}
+                        max={500}
                         value={maxPlayers}
                         onChange={(e) => setMaxPlayers(e.target.value)}
                         className="w-full bg-[#3a3734] border border-white/10 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#81b64c]"

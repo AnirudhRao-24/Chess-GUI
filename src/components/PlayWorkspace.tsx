@@ -67,6 +67,8 @@ import {
   saveCachedGameReview,
 } from "@/lib/stockfish-review";
 import { playChessSound } from "@/lib/sounds";
+import { copyTextSafe } from "@/lib/clipboard";
+import { waitForFirebaseAuthUser } from "@/lib/firebase";
 import type { EngineMoveResult } from "@/lib/engine";
 import { FriendRecord, GameRecord, UserRecord } from "@/types/models";
 import { isFirebaseConfigured } from "@/lib/firebase";
@@ -80,11 +82,14 @@ import {
 import {
   acceptOnlineDraw,
   applyMyOnlineEloIfNeeded,
+  claimOnlineTimeout,
   computeLiveClocks,
   createOnlineRoom,
   declineOnlineDraw,
   findOrCreateQuickMatch,
   getClientPlayerKey,
+  getShareableOnlineRoomUrl,
+  getStoredGuestPlayerKey,
   joinOnlineRoom,
   makeOnlineMove,
   offerOnlineDraw,
@@ -153,6 +158,7 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
 
   const {
     user,
+    loadingUser,
     setUser,
     refreshUser,
     soundEnabled,
@@ -238,16 +244,20 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
   const pendingHintRef = useRef<string | null>(null);
 
   // Online Firestore room state
+  const [onlinePreferredColor, setOnlinePreferredColor] = useState<"w" | "b" | "random">("w");
   const [activeRoomCode, setActiveRoomCode] = useState<string | null>(urlRoom ? urlRoom.toUpperCase() : null);
   const wsConnected = mode === "online" && isFirebaseConfigured();
   const [onlineSearching, setOnlineSearching] = useState(false);
   const [onlineRoom, setOnlineRoom] = useState<OnlineRoomState | null>(null);
   const prevRoomRef = useRef<OnlineRoomState | null>(null);
+  const autoJoinedRoomRef = useRef<string | null>(null);
+  const timeoutClaimedRef = useRef<string | null>(null);
   const [myOnlineColor, setMyOnlineColor] = useState<Color | "spectator">("w");
   const [joinCodeInput, setJoinCodeInput] = useState(urlRoom || "");
   const [onlineError, setOnlineError] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState("");
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedRoomCode, setCopiedRoomCode] = useState(false);
 
   const activeBot: BotProfile = useMemo(() => getBotById(selectedBotId), [selectedBotId]);
 
@@ -676,9 +686,13 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
         return;
       }
 
-      if (msg.id === pendingBotRef.current && msg.result) {
+      if (msg.id === pendingBotRef.current) {
         pendingBotRef.current = null;
-        applyBotMove(msg.result);
+        if (msg.result) {
+          applyBotMove(msg.result);
+        } else {
+          setBotThinking(false);
+        }
       }
     };
 
@@ -814,28 +828,41 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
       setLobbyState(lobby);
     });
 
-    if (urlRoom) {
-      void joinOnlineRoom(urlRoom, user).then((res) => {
-        if (!res.ok) {
-          setOnlineError(res.error);
-        } else {
-          setOnlineError(null);
-          setActiveRoomCode(res.code);
-          setMyOnlineColor(res.color);
-          if (res.color === "w" || res.color === "b") setOrientation(res.color);
-        }
-      });
+    let active = true;
+    if (urlRoom && !loadingUser) {
+      const normalizedUrlRoom = urlRoom.trim().toUpperCase();
+      if (autoJoinedRoomRef.current !== normalizedUrlRoom) {
+        autoJoinedRoomRef.current = normalizedUrlRoom;
+        void waitForFirebaseAuthUser().then(async () => {
+          if (!active) return;
+          const res = await joinOnlineRoom(normalizedUrlRoom, user);
+          if (!active) return;
+          if (!res.ok) {
+            setOnlineError(res.error);
+          } else {
+            setOnlineError(null);
+            setPreviewPly(null);
+            setShowGameOverModal(false);
+            setPremove(null);
+            setActiveRoomCode(res.code);
+            setMyOnlineColor(res.color);
+            if (res.color === "w" || res.color === "b") setOrientation(res.color);
+          }
+        });
+      }
     }
 
     return () => {
+      active = false;
       unsubLobby();
     };
-  }, [mode, urlRoom, user]);
+  }, [loadingUser, mode, urlRoom, user]);
 
   // Firestore real-time subscription to active room
   useEffect(() => {
     if (mode !== "online" || !activeRoomCode) {
       prevRoomRef.current = null;
+      timeoutClaimedRef.current = null;
       queueMicrotask(() => setOnlineRoom(null));
       return;
     }
@@ -848,10 +875,28 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
       }
 
       const myKey = getClientPlayerKey(user);
-      if (room.white?.playerKey === myKey) setMyOnlineColor("w");
-      else if (room.black?.playerKey === myKey) setMyOnlineColor("b");
+      const guestKey = getStoredGuestPlayerKey();
+      let detectedColor: Color | "spectator" = "spectator";
+      if (
+        room.white?.playerKey === myKey ||
+        (user && room.white?.uid === user.id) ||
+        (!room.white?.uid && guestKey && room.white?.playerKey === guestKey)
+      ) {
+        detectedColor = "w";
+      } else if (
+        room.black?.playerKey === myKey ||
+        (user && room.black?.uid === user.id) ||
+        (!room.black?.uid && guestKey && room.black?.playerKey === guestKey)
+      ) {
+        detectedColor = "b";
+      }
+      setMyOnlineColor(detectedColor);
 
       const prev = prevRoomRef.current;
+      if (!prev && (detectedColor === "w" || detectedColor === "b")) {
+        setOrientation(detectedColor);
+      }
+
       const { whiteMs, blackMs } = computeLiveClocks(room);
       const synced: OnlineRoomState = {
         ...room,
@@ -863,6 +908,7 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
         const lastSan = synced.moves[synced.moves.length - 1];
         playSoundForMove(lastSan, lastSan.includes("x") ? "p" : undefined);
         setPreviewPly(null);
+        setOnlineError(null);
       }
 
       if (!prev && synced.status === "active") {
@@ -875,6 +921,8 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
 
       if (prev && prev.status === "finished" && synced.status === "active") {
         setShowGameOverModal(false);
+        setRatingDelta(null);
+        timeoutClaimedRef.current = null;
         reviewGenRef.current++;
         setPostGameReview(null);
         setPostGameReviewLoading(false);
@@ -883,7 +931,12 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
       if (prev && prev.status !== "finished" && synced.status === "finished") {
         playChessSound("end", soundEnabled);
         setShowGameOverModal(true);
-        void applyMyOnlineEloIfNeeded(synced, user).then(() => refreshUser());
+        void applyMyOnlineEloIfNeeded(synced, user).then((eloRes) => {
+          if (typeof eloRes.delta === "number") {
+            setRatingDelta(eloRes.delta);
+          }
+          return refreshUser();
+        });
         if (synced.moves.length >= 2) {
           const gen = ++reviewGenRef.current;
           setPostGameReview(null);
@@ -911,32 +964,81 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     return () => unsub();
   }, [activeRoomCode, mode, playSoundForMove, refreshUser, soundEnabled, user]);
 
+  const onlineCode = onlineRoom?.code;
+  const onlineStatus = onlineRoom?.status;
+  const onlineTurn = onlineRoom?.turn;
+  const onlineClockStarted = onlineRoom?.clockStarted;
+  const onlineMovesLen = onlineRoom?.moves.length ?? 0;
+
+  const submitOnlineMove = useCallback(
+    (roomSnapshot: OnlineRoomState, from: string, to: string, promotion: PieceSymbol = "q"): boolean => {
+      if (roomSnapshot.status !== "active" || previewPly !== null) return false;
+      if (myOnlineColor !== roomSnapshot.turn) return false;
+
+      let localChess: Chess;
+      let moved;
+      try {
+        localChess = new Chess(roomSnapshot.fen);
+        moved = localChess.move({ from, to, promotion });
+      } catch {
+        return false;
+      }
+      if (!moved) return false;
+
+      setOnlineError(null);
+      setPremove(null);
+
+      // Optimistic local update for zero-lag piece movement; Firestore snapshot keeps authoritative state.
+      const nextMoves = [...(roomSnapshot.moves || []), moved.san];
+      const nextStatus: OnlineRoomState["status"] = localChess.isGameOver() ? "finished" : "active";
+      setOnlineRoom((cur) => {
+        if (!cur || cur.code !== roomSnapshot.code || cur.moves.length !== roomSnapshot.moves.length) {
+          return cur;
+        }
+        return {
+          ...cur,
+          status: nextStatus,
+          fen: localChess.fen(),
+          turn: localChess.turn(),
+          inCheck: localChess.inCheck(),
+          lastMove: { from: moved.from, to: moved.to },
+          moves: nextMoves,
+        };
+      });
+
+      void makeOnlineMove({
+        code: roomSnapshot.code,
+        myColor: roomSnapshot.turn,
+        from,
+        to,
+        promotion,
+      }).then((res) => {
+        if (!res.ok) {
+          setOnlineRoom((cur) => (cur && cur.code === roomSnapshot.code ? roomSnapshot : cur));
+          if (res.error) setOnlineError(res.error);
+        }
+      });
+      return true;
+    },
+    [myOnlineColor, previewPly]
+  );
+
   // Execute online premove when turn returns to us
   useEffect(() => {
     if (
       mode !== "online" ||
       !onlineRoom ||
-      onlineRoom.status !== "active" ||
-      onlineRoom.turn !== myOnlineColor ||
+      onlineStatus !== "active" ||
+      onlineTurn !== myOnlineColor ||
       !premove
     ) {
       return;
     }
     const pm = premove;
     queueMicrotask(() => {
-      setPremove(null);
-      void makeOnlineMove({
-        code: onlineRoom.code,
-        myColor: onlineRoom.turn,
-        from: pm.from,
-        to: pm.to,
-        promotion: "q",
-      });
+      submitOnlineMove(onlineRoom, pm.from, pm.to, "q");
     });
-  }, [mode, myOnlineColor, onlineRoom, premove]);
-
-  const onlineStatus = onlineRoom?.status;
-  const onlineClockStarted = onlineRoom?.clockStarted;
+  }, [mode, myOnlineColor, onlineCode, onlineMovesLen, onlineRoom, onlineStatus, onlineTurn, premove, submitOnlineMove]);
 
   useEffect(() => {
     if (mode !== "online" || onlineStatus !== "active" || !onlineClockStarted) {
@@ -946,15 +1048,25 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
       setOnlineRoom((prev) => {
         if (!prev || prev.status !== "active" || !prev.clockStarted) return prev;
         if (prev.turn === "w" && prev.white) {
+          const nextMs = Math.max(0, prev.white.remainingMs - 200);
+          if (nextMs <= 0 && timeoutClaimedRef.current !== `${prev.code}:${prev.moves.length}`) {
+            timeoutClaimedRef.current = `${prev.code}:${prev.moves.length}`;
+            void claimOnlineTimeout(prev.code);
+          }
           return {
             ...prev,
-            white: { ...prev.white, remainingMs: Math.max(0, prev.white.remainingMs - 200) },
+            white: { ...prev.white, remainingMs: nextMs },
           };
         }
         if (prev.turn === "b" && prev.black) {
+          const nextMs = Math.max(0, prev.black.remainingMs - 200);
+          if (nextMs <= 0 && timeoutClaimedRef.current !== `${prev.code}:${prev.moves.length}`) {
+            timeoutClaimedRef.current = `${prev.code}:${prev.moves.length}`;
+            void claimOnlineTimeout(prev.code);
+          }
           return {
             ...prev,
-            black: { ...prev.black, remainingMs: Math.max(0, prev.black.remainingMs - 200) },
+            black: { ...prev.black, remainingMs: nextMs },
           };
         }
         return prev;
@@ -964,18 +1076,8 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
   }, [mode, onlineStatus, onlineClockStarted]);
 
   const handleOnlineMove = (from: string, to: string, promotion?: PieceSymbol) => {
-    if (!onlineRoom || onlineRoom.status !== "active" || previewPly !== null) return false;
-    if (myOnlineColor !== onlineRoom.turn) return false;
-    void makeOnlineMove({
-      code: onlineRoom.code,
-      myColor: onlineRoom.turn,
-      from,
-      to,
-      promotion: promotion || "q",
-    }).then((res) => {
-      if (!res.ok && res.error) setOnlineError(res.error);
-    });
-    return true;
+    if (!onlineRoom) return false;
+    return submitOnlineMove(onlineRoom, from, to, promotion || "q");
   };
 
   const requestHint = () => {
@@ -1027,6 +1129,9 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     } else {
       if (c.history().length < 1) return;
       c.undo();
+      if (autoFlipLocal) {
+        setOrientation(c.turn());
+      }
     }
     setFen(c.fen());
     setMoves(c.history());
@@ -1251,6 +1356,7 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
 
           <div className="relative">
             <ChessBoard
+              key={mode === "online" ? `online-${onlineRoom?.code || "lobby"}` : mode}
               fen={mode === "hub" ? new Chess().fen() : displayedFen}
               orientation={orientation}
               interactive={
@@ -1265,14 +1371,16 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
               allowedColor={
                 mode === "online"
                   ? myOnlineColor === "spectator"
-                    ? "w"
+                    ? "none"
                     : myOnlineColor
                   : mode === "bot"
                     ? humanColor
                     : "both"
               }
               allowPremove={
-                (mode === "online" && onlineRoom?.status === "active") ||
+                (mode === "online" &&
+                  onlineRoom?.status === "active" &&
+                  (myOnlineColor === "w" || myOnlineColor === "b")) ||
                 (mode === "bot" && botInGame && gameStatus === "active")
               }
               premove={premove}
@@ -1582,11 +1690,12 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
             wsConnected={wsConnected}
             onlineSearching={onlineSearching}
             onlineError={onlineError}
-            timeControl={timeControl}
+            timeControl={timeControl === "untimed" ? "10+0" : timeControl}
             setTimeControl={setTimeControl}
             ratedMatch={ratedMatch}
             setRatedMatch={setRatedMatch}
-            preferredColor={preferredColor}
+            preferredColor={onlinePreferredColor}
+            setPreferredColor={setOnlinePreferredColor}
             recentGames={recentGames}
             topPlayers={topPlayers}
             friends={friends}
@@ -1599,6 +1708,10 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
             onStartQuickMatch={async (tc, variant) => {
               setOnlineSearching(true);
               setOnlineError(null);
+              setPreviewPly(null);
+              setShowGameOverModal(false);
+              setRatingDelta(null);
+              setPremove(null);
               try {
                 const match = await findOrCreateQuickMatch({
                   timeControl: tc,
@@ -1618,19 +1731,34 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
               setOnlineSearching(false);
               setActiveRoomCode(null);
               setOnlineRoom(null);
-            }}
-            onCreateRoom={async (tc, variant) => {
+              setPreviewPly(null);
+              setPremove(null);
               setOnlineError(null);
+            }}
+            onCreateRoom={async (tc, variant, copyLink) => {
+              setOnlineError(null);
+              setPreviewPly(null);
+              setShowGameOverModal(false);
+              setRatingDelta(null);
+              setPremove(null);
               try {
                 const created = await createOnlineRoom({
                   timeControl: tc,
-                  preferredColor,
+                  preferredColor: onlinePreferredColor,
                   variant: variant === "chess960" ? "chess960" : "standard",
                   user,
                 });
                 setActiveRoomCode(created.code);
                 setMyOnlineColor(created.color);
                 setOrientation(created.color);
+                if (copyLink) {
+                  const shareUrl = getShareableOnlineRoomUrl(created.code);
+                  const copied = await copyTextSafe(shareUrl);
+                  if (copied) {
+                    setCopiedCode(true);
+                    setTimeout(() => setCopiedCode(false), 2400);
+                  }
+                }
                 playChessSound("start", soundEnabled);
               } catch (err) {
                 setOnlineError(err instanceof Error ? err.message : "Could not create room.");
@@ -1638,6 +1766,10 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
             }}
             onJoinRoom={async (code) => {
               setOnlineError(null);
+              setPreviewPly(null);
+              setShowGameOverModal(false);
+              setRatingDelta(null);
+              setPremove(null);
               const res = await joinOnlineRoom(code, user);
               if (!res.ok) {
                 setOnlineError(res.error);
@@ -2008,28 +2140,80 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
             )}
 
             {mode === "online" && onlineRoom && (
-              <div className="px-3.5 py-2.5 border-b border-white/5 bg-black/20 flex items-center justify-between gap-2">
-                <div className="text-xs">
-                  <span className="text-white/50 font-bold">ROOM {onlineRoom.code}</span>
-                  <span className="ml-2 text-white font-semibold">
-                    {onlineRoom.status === "waiting"
-                      ? "Waiting for opponent..."
-                      : `Playing as ${myOnlineColor === "w" ? "White" : "Black"}`}
-                  </span>
+              <div className="px-3.5 py-2.5 border-b border-white/5 bg-black/20 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 text-xs min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyTextSafe(onlineRoom.code).then((ok) => {
+                          if (ok) {
+                            setCopiedRoomCode(true);
+                            setTimeout(() => setCopiedRoomCode(false), 1800);
+                          }
+                        });
+                      }}
+                      title="Copy Room Code"
+                      className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white font-mono font-bold tracking-wider flex items-center gap-1 transition"
+                    >
+                      <span>{onlineRoom.code}</span>
+                      {copiedRoomCode ? (
+                        <Check className="w-3 h-3 text-[#81b64c]" />
+                      ) : (
+                        <Copy className="w-3 h-3 text-white/60" />
+                      )}
+                    </button>
+                    <span
+                      className={`font-semibold truncate ${
+                        onlineRoom.status === "waiting"
+                          ? "text-amber-300"
+                          : myOnlineColor === activeTurn
+                            ? "text-[#a3d160]"
+                            : "text-white/80"
+                      }`}
+                    >
+                      {onlineRoom.status === "waiting"
+                        ? `Waiting (${myOnlineColor === "w" ? "You: White" : "You: Black"})`
+                        : onlineRoom.status === "finished"
+                          ? "Game finished"
+                          : myOnlineColor === "spectator"
+                            ? `Spectating (${activeTurn === "w" ? "White" : "Black"} to move)`
+                            : myOnlineColor === activeTurn
+                              ? `Your turn (${myOnlineColor === "w" ? "White" : "Black"})`
+                              : `Opponent's turn (${activeTurn === "w" ? "White" : "Black"} to move)`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = getShareableOnlineRoomUrl(onlineRoom.code);
+                      void copyTextSafe(url).then((ok) => {
+                        if (ok) {
+                          setCopiedCode(true);
+                          setTimeout(() => setCopiedCode(false), 1800);
+                        }
+                      });
+                    }}
+                    className="chess-btn-secondary px-2.5 py-1 rounded text-[11px] flex items-center gap-1 shrink-0"
+                  >
+                    {copiedCode ? <Check className="w-3 h-3 text-[#81b64c]" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedCode ? "Copied!" : "Invite Link"}</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const url = `${window.location.origin}/play/online?room=${onlineRoom.code}`;
-                    navigator.clipboard?.writeText(url);
-                    setCopiedCode(true);
-                    setTimeout(() => setCopiedCode(false), 1800);
-                  }}
-                  className="chess-btn-secondary px-2.5 py-1 rounded text-[11px] flex items-center gap-1"
-                >
-                  {copiedCode ? <Check className="w-3 h-3 text-[#81b64c]" /> : <Copy className="w-3 h-3" />}
-                  <span>{copiedCode ? "Copied!" : "Invite Link"}</span>
-                </button>
+
+                {onlineError && (
+                  <div className="p-2 rounded bg-red-500/15 border border-red-500/40 text-[11px] text-red-200 flex items-center justify-between gap-2">
+                    <span>{onlineError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setOnlineError(null)}
+                      className="text-red-300 hover:text-white shrink-0"
+                      aria-label="Dismiss error"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2253,8 +2437,19 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                     <button
                       type="button"
                       onClick={() => {
+                        setOnlineSearching(false);
                         setActiveRoomCode(null);
                         setOnlineRoom(null);
+                        setPreviewPly(null);
+                        setShowGameOverModal(false);
+                        setPremove(null);
+                        setOnlineError(null);
+                        setRatingDelta(null);
+                        if (typeof window !== "undefined" && window.location.search.includes("room=")) {
+                          const url = new URL(window.location.href);
+                          url.searchParams.delete("room");
+                          window.history.replaceState({}, "", url.pathname + url.search);
+                        }
                       }}
                       className="chess-btn-secondary h-11 rounded-[10px] flex items-center justify-center gap-1.5 text-xs"
                     >
@@ -2269,7 +2464,11 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => navigator.clipboard?.writeText(chessRef.current.pgn())}
+                    onClick={() =>
+                      void copyTextSafe(
+                        mode === "online" ? onlineRoom?.pgn || "*" : chessRef.current.pgn()
+                      )
+                    }
                     className="hover:text-white"
                     title="Copy PGN"
                   >

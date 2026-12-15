@@ -983,7 +983,7 @@ export function CoachWorkspace() {
               <button
                 type="button"
                 onClick={handleTakeback}
-                disabled={gameStatus !== "active" || moves.length < 2}
+                disabled={gameStatus !== "active" || coachThinking || moves.length < 2}
                 className="chess-btn-secondary py-2.5 rounded-[6px] flex items-center justify-center gap-1 disabled:opacity-40"
               >
                 <Undo2 className="w-3.5 h-3.5" />
@@ -991,7 +991,12 @@ export function CoachWorkspace() {
               </button>
               <button
                 type="button"
-                onClick={() => setInGame(false)}
+                onClick={() => {
+                  pendingBotRef.current = null;
+                  pendingHintRef.current = null;
+                  setCoachThinking(false);
+                  setInGame(false);
+                }}
                 className="chess-btn-secondary py-2.5 rounded-[6px] flex items-center justify-center gap-1"
               >
                 <RefreshCw className="w-3.5 h-3.5" />

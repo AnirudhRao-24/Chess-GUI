@@ -23,6 +23,7 @@ import { detectBrowserCountry } from "@/lib/country";
 import {
   getFirebaseDb,
   isFirebaseConfigured,
+  waitForFirebaseAuthUser,
 } from "@/lib/firebase";
 import {
   isSafeAvatarUrl,
@@ -708,6 +709,10 @@ export async function saveGameRecord(
 
   if (currentUser && isFirebaseConfigured()) {
     try {
+      const fbUser = await waitForFirebaseAuthUser();
+      if (!fbUser || fbUser.uid !== currentUser.id) {
+        throw new Error("AUTH_NOT_READY");
+      }
       const db = getFirebaseDb();
       const docRef = await addDoc(collection(db, "games"), payload);
       if (updatedUser && updatedUser !== currentUser) {
@@ -928,11 +933,22 @@ export async function createTournamentRecord(
   },
   user: UserRecord | null
 ): Promise<TournamentRecord> {
-  const pKey = user ? `u-${user.id}` : sanitizeGuestParticipantKey(body.participantKey);
-  const creatorName = sanitizeText(user?.display_name || "Guest", 40) || "Guest";
+  const fbUser = await waitForFirebaseAuthUser();
+  const effectiveUser = fbUser && user && fbUser.uid === user.id ? user : null;
+  const pKey = effectiveUser
+    ? `u-${effectiveUser.id}`
+    : sanitizeGuestParticipantKey(body.participantKey);
+  const creatorName = sanitizeText(effectiveUser?.display_name || "Guest", 40) || "Guest";
   const format = body.format || "Blitz";
   const type = body.type || "Arena";
   const nowIso = new Date().toISOString();
+
+  const clampIntOrNull = (val: unknown, min: number, max: number): number | null => {
+    if (typeof val !== "number" || !Number.isFinite(val)) return null;
+    const rounded = Math.round(val);
+    if (rounded < min || rounded > max) return null;
+    return rounded;
+  };
 
   const docData = {
     title: sanitizeText(body.title || `${format} ${type}`, 80) || `${format} ${type}`,
@@ -945,16 +961,16 @@ export async function createTournamentRecord(
     duration: sanitizeText(body.duration || "1 hr", 30) || "1 hr",
     rated: body.rated === false ? 0 : 1,
     pairing_logic: sanitizeText(body.pairingLogic || "Rating-based", 32) || "Rating-based",
-    rounds: typeof body.rounds === "number" ? body.rounds : null,
-    days_per_move: typeof body.daysPerMove === "number" ? body.daysPerMove : null,
-    group_size: typeof body.groupSize === "number" ? body.groupSize : null,
-    min_rating: typeof body.minRating === "number" ? body.minRating : null,
-    max_rating: typeof body.maxRating === "number" ? body.maxRating : null,
-    max_players: typeof body.maxPlayers === "number" ? body.maxPlayers : null,
+    rounds: type === "Swiss" ? clampIntOrNull(body.rounds, 1, 50) : null,
+    days_per_move: type === "Daily Knockout" ? clampIntOrNull(body.daysPerMove, 1, 30) : null,
+    group_size: type === "Daily Knockout" ? clampIntOrNull(body.groupSize, 2, 100) : null,
+    min_rating: clampIntOrNull(body.minRating, 100, 3500),
+    max_rating: clampIntOrNull(body.maxRating, 100, 3500),
+    max_players: clampIntOrNull(body.maxPlayers, 2, 500),
     setup_type: sanitizeText(body.setupType || "Standard", 32) || "Standard",
     start_at: body.startAt || nowIso,
     status: "Open",
-    created_by_user_id: user?.id ?? null,
+    created_by_user_id: effectiveUser?.id ?? null,
     created_by_name: creatorName,
     participant_keys: [pKey],
     players_count: 1,
@@ -972,7 +988,11 @@ export async function toggleTournamentMembership(
   user: UserRecord | null,
   guestParticipantKey?: string
 ): Promise<TournamentRecord> {
-  const pKey = user ? `u-${user.id}` : sanitizeGuestParticipantKey(guestParticipantKey);
+  const fbUser = await waitForFirebaseAuthUser();
+  const effectiveUser = fbUser && user && fbUser.uid === user.id ? user : null;
+  const pKey = effectiveUser
+    ? `u-${effectiveUser.id}`
+    : sanitizeGuestParticipantKey(guestParticipantKey);
   const db = getFirebaseDb();
   const ref = doc(db, "tournaments", tournamentId);
 
