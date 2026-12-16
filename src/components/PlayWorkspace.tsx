@@ -473,12 +473,18 @@ export function PlayWorkspace({ defaultView = "hub" }: { defaultView?: PlayViewM
     pendingBotRef.current = reqId;
     const fenSnapshot = c.fen();
 
-    if (bot.id === "anirudh_chess_v1") {
+    const customEngineMap: Record<string, "anirudh-v1" | "anirudh-v2" | "anirudh-v3"> = {
+      anirudh_chess_v1: "anirudh-v1",
+      anirudh_chess_v2: "anirudh-v2",
+      anirudh_chess_v3: "anirudh-v3",
+    };
+    const customEngine = customEngineMap[bot.id];
+    if (customEngine) {
       if (workerRef.current) {
         workerRef.current.postMessage({
           id: reqId,
           type: "bestMove",
-          engine: "anirudh-v1",
+          engine: customEngine,
           fen: fenSnapshot,
           depth: bot.depth,
         });

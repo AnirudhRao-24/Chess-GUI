@@ -47,7 +47,7 @@ export interface BotAppearance {
   accentColor?: string;
   accessory?: AccessoryStyle;
   expression?: ExpressionStyle;
-  specialKind?: "engine" | "custom_v1";
+  specialKind?: "engine" | "custom_v1" | "custom_v2" | "custom_v3";
   engineLevel?: number;
 }
 
@@ -532,6 +532,54 @@ export const BOTS: BotProfile[] = [
       outfit: "suit",
       shirtColor: "#991b1b",
       specialKind: "custom_v1",
+    },
+  }),
+  makeBot({
+    id: "anirudh_chess_v2",
+    name: "ANIRUDH CHESS v2",
+    rating: 2672,
+    tier: "Custom Engine",
+    country: "IN",
+    title: "Chess v2",
+    tagline:
+      "Your v2 UCI engine: zero-allocation 64-square core, Zobrist TT, PVS, SEE, LMR, Singular Extensions, ProbCut & Tapered PeSTO (~2672 CCRL Blitz Elo).",
+    depth: 18,
+    blunderRate: 0,
+    quiescence: true,
+    startQuote: "ANIRUDH CHESS v2 ready (2672 Elo). Let's test your tactics against PVS & Singular Search!",
+    appearance: {
+      bgFrom: "#2c2b28",
+      bgTo: "#181715",
+      skin: "#f97316",
+      hair: "#1f1e1b",
+      hairStyle: "quiff",
+      outfit: "suit",
+      shirtColor: "#9a3412",
+      specialKind: "custom_v2",
+    },
+  }),
+  makeBot({
+    id: "anirudh_chess_v3",
+    name: "ANIRUDH CHESS v3",
+    rating: 3215,
+    tier: "Custom Engine",
+    country: "IN",
+    title: "Chess v3",
+    tagline:
+      "Your flagship v3 NNUE engine: 64-bit Magic Bitboards, (768->512)x2->8 SCReLU NNUE, Finny tables, ContHist & CorrHist (~3215 CCRL Blitz Elo).",
+    depth: 20,
+    blunderRate: 0,
+    quiescence: true,
+    startQuote: "ANIRUDH CHESS v3 NNUE online (3215 Elo). Grandmaster-grade SCReLU neural evaluation engaged!",
+    appearance: {
+      bgFrom: "#2c2b28",
+      bgTo: "#181715",
+      skin: "#a855f7",
+      hair: "#1f1e1b",
+      hairStyle: "quiff",
+      outfit: "suit",
+      shirtColor: "#6b21a8",
+      specialKind: "custom_v3",
     },
   }),
 

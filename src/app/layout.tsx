@@ -6,7 +6,7 @@ import { AppShell } from "@/components/AppShell";
 export const metadata: Metadata = {
   title: "ChessClone — Play Chess Online & Offline",
   description:
-    "Chess.com-style web, desktop, Android, and iPhone PWA with client-side Stockfish 19 Full NNUE, ANIRUDH CHESS v1, online multiplayer, and free stats.",
+    "Chess.com-style web, desktop, Android, and iPhone PWA with client-side Stockfish 19 Full NNUE, ANIRUDH CHESS v1/v2/v3, online multiplayer, and free stats.",
   icons: {
     icon: "/icon.png",
     apple: "/apple-touch-icon.png",
